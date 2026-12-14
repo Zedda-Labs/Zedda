@@ -164,7 +164,8 @@ def compute_distribution_shift(
                 ks_stat = 0.0
                 wd = 0.0
             else:
-                psi = 2.0  # Divergent point masses
+                eps = 0.0001
+                psi = 2.0 * (1.0 - eps) * math.log(1.0 / eps)
                 ks_stat = 1.0
                 wd = float(abs(cb_min - ca_min))
         else:
@@ -354,7 +355,7 @@ def compute_category_diff(
                     "jaccard": None,
                     "overflowed": True,
                     "status": "INDETERMINATE",
-                    "reason": "Distinct values overflowed (>64 categories); exact category membership diff unavailable",
+                    "reason": "Distinct values truncated or overflowed; exact category membership diff unavailable",
                 }
             )
         # Case 2: Complete non-empty categorical evidence
