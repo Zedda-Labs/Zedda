@@ -42,6 +42,8 @@ def compute_ml_readiness_score(p: Any) -> dict:
     drop_cols = []
 
     for col in p.columns:
+        col_has_issue = False
+
         # High nulls = critical (drop)
         if col.null_pct > 50:
             issues.append(
@@ -55,24 +57,6 @@ def compute_ml_readiness_score(p: Any) -> dict:
             )
             drop_cols.append(col.name)
             score -= 15
-            continue
-
-        # Moderate nulls = critical (impute)
-        if col.null_pct > 5:
-            if col.type_str in ("int", "float"):
-                fix = f"df[{col.name!r}] = df[{col.name!r}].fillna(df[{col.name!r}].median())"
-            else:
-                fix = f"df[{col.name!r}] = df[{col.name!r}].fillna(df[{col.name!r}].mode()[0])"
-            issues.append(
-                {
-                    "column": col.name,
-                    "severity": "critical",
-                    "message": f"{col.null_pct:.1f}% nulls",
-                    "fix_code": fix,
-                    "is_good": False,
-                }
-            )
-            score -= 10
             continue
 
         # ID-like integer column = warning (drop)
@@ -105,20 +89,6 @@ def compute_ml_readiness_score(p: Any) -> dict:
             score -= 5
             continue
 
-        # High cardinality string = warning (encode)
-        if col.type_str in ("str", "unknown") and (col.unique_approx or 0) > 50:
-            issues.append(
-                {
-                    "column": col.name,
-                    "severity": "warning",
-                    "message": f"{int(col.unique_approx or 0):,} unique values, high cardinality",
-                    "fix_code": f"df[{col.name!r}] = pd.Categorical(df[{col.name!r}]).codes",
-                    "is_good": False,
-                }
-            )
-            score -= 3
-            continue
-
         # Constant column = info (drop)
         if col.is_constant:
             issues.append(
@@ -133,6 +103,41 @@ def compute_ml_readiness_score(p: Any) -> dict:
             drop_cols.append(col.name)
             score -= 2
             continue
+
+        # Moderate nulls = critical (impute)
+        if col.null_pct > 5:
+            if col.type_str in ("int", "float"):
+                fix = (
+                    f"df[{col.name!r}] = pd.to_numeric(df[{col.name!r}], errors='coerce'); "
+                    f"df[{col.name!r}] = df[{col.name!r}].fillna(df[{col.name!r}].median())"
+                )
+            else:
+                fix = f"df[{col.name!r}] = df[{col.name!r}].fillna(df[{col.name!r}].mode()[0])"
+            issues.append(
+                {
+                    "column": col.name,
+                    "severity": "critical",
+                    "message": f"{col.null_pct:.1f}% nulls",
+                    "fix_code": fix,
+                    "is_good": False,
+                }
+            )
+            score -= 10
+            col_has_issue = True
+
+        # High cardinality string = warning (encode)
+        if col.type_str in ("str", "unknown") and (col.unique_approx or 0) > 50:
+            issues.append(
+                {
+                    "column": col.name,
+                    "severity": "warning",
+                    "message": f"{int(col.unique_approx or 0):,} unique values, high cardinality",
+                    "fix_code": f"df[{col.name!r}] = pd.Categorical(df[{col.name!r}]).codes",
+                    "is_good": False,
+                }
+            )
+            score -= 3
+            col_has_issue = True
 
         # Outlier = info (clip)
         if is_outlier_column(col):
@@ -149,6 +154,9 @@ def compute_ml_readiness_score(p: Any) -> dict:
                 }
             )
             score -= 2
+            col_has_issue = True
+
+        if col_has_issue:
             continue
 
         # "Looks good" — no issues
