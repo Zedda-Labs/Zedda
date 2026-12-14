@@ -480,6 +480,7 @@ DatasetProfile ArrowProfiler::finalize() {
                     cp.exact_int_min = accs_[i].exact_int_min;
                     cp.exact_int_max = accs_[i].exact_int_max;
                     cp.exact_int_sum = accs_[i].exact_int_sum;
+                    cp.exact_int_sum_overflowed = accs_[i].exact_int_sum_overflowed;
                 }
             }
         }
@@ -493,8 +494,6 @@ DatasetProfile ArrowProfiler::finalize() {
         }
         
         cp.has_high_nulls = cp.null_pct > 20.0;
-        cp.is_constant = cp.unique_approx <= 1;
-        cp.is_high_cardinality = cp.unique_pct > 90.0;
 
         // ── Histogram bins (numeric cols, from merged reservoir) ───
         if ((accs_[i].type == ColumnType::INTEGER || accs_[i].type == ColumnType::FLOAT)
@@ -522,6 +521,9 @@ DatasetProfile ArrowProfiler::finalize() {
             cp.unique_exact       = static_cast<int64_t>(cp.top_values.size());
             cp.exact_unique_valid = true;
             cp.unique_approx      = cp.unique_exact;
+            cp.unique_pct = (cp.valid_count > 0)
+                ? 100.0 * static_cast<double>(cp.unique_exact) / cp.valid_count
+                : 0.0;
             
             if (cp.top_values.size() > 100) {
                 cp.top_values.resize(100);
@@ -568,6 +570,8 @@ DatasetProfile ArrowProfiler::finalize() {
         }
         
         total_null_cells += cp.null_count;
+        cp.is_constant = (cp.valid_count > 0) && (cp.unique_approx == 1);
+        cp.is_high_cardinality = cp.unique_pct > 90.0;
         
         if (cp.type_str == "int" || cp.type_str == "float" || cp.type_str == "bool") {
             profile.num_numeric++;
