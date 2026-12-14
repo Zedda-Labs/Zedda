@@ -155,6 +155,19 @@ def apply_cleaning_fixes(
             )
             continue
 
+        # ID-like string -> drop (matches collect_warnings/clean)
+        if col.type_str in ("str", "unknown") and col.unique_pct > 80:
+            df = df.drop(columns=[col_name], errors="ignore")
+            dropped_cols.append(col_name)
+            audit_actions.append(
+                {
+                    "column": col_name,
+                    "action": "drop",
+                    "reason": "ID-like string column (unique_pct > 80%)",
+                }
+            )
+            continue
+
         # High cardinality string -> label encode
         if col.type_str in ("str", "unknown") and col.unique_approx > 50:
             df[col_name] = pd.Categorical(df[col_name]).codes
