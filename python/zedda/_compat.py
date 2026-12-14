@@ -170,6 +170,11 @@ def legacy_to_profile_result(
             exact_int_min_val=int(getattr(c, "exact_int_min", 0)),
             exact_int_max_val=int(getattr(c, "exact_int_max", 0)),
             exact_int_sum_val=int(getattr(c, "exact_int_sum", 0)),
+            exact_int_sum_overflowed_val=bool(
+                getattr(c, "exact_int_sum_overflowed", False)
+            ),
+            null_count_val=int(null_c),
+            mean_str_len_val=float(getattr(c, "mean_str_len", 0.0)),
         )
         cols.append(cp)
 
