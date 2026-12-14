@@ -257,16 +257,7 @@ def render_shape_descriptor(col: Any, total_rows: int = 0) -> str:
             pct0 = 100 - pct1
             return f"0: {pct0}% {v_sep} 1: {pct1}%"
 
-        bins = [b for b in getattr(col, "histogram_bins", []) if b > 0]
-        if len(bins) == 2 and non_null > 0:
-            pct0 = int(round(bins[0] / non_null * 100))
-            pct1 = 100 - pct0
-            return f"0: {pct0}% {v_sep} 1: {pct1}%"
-        elif len(bins) == 3 and non_null > 0:
-            pct0 = int(round(bins[0] / non_null * 100))
-            pct1 = int(round(bins[1] / non_null * 100))
-            pct2 = max(0, 100 - pct0 - pct1)
-            return f"1: {pct0}% {v_sep} 2: {pct1}% {v_sep} 3: {pct2}%"
+        return f"Discrete ({int(uniq)} vals)"
 
     # 2. High Cardinality / ID Column handling
     if total_rows > 0 and (
