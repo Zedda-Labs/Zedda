@@ -71,6 +71,9 @@ class ColumnProfile:
     exact_int_min_val: int = field(default=0, repr=False)
     exact_int_max_val: int = field(default=0, repr=False)
     exact_int_sum_val: int = field(default=0, repr=False)
+    exact_int_sum_overflowed_val: bool = field(default=False, repr=False)
+    null_count_val: int | None = field(default=None, repr=False)
+    mean_str_len_val: float = field(default=0.0, repr=False)
 
     @property
     def is_pure_int64(self) -> bool:
@@ -142,7 +145,15 @@ class ColumnProfile:
         if self.is_pure_int64 and self.exact_int_max is not None:
             return self.exact_int_max
         m = self.metrics.get("max")
-        return m.value if m else None
+        if m and m.value is not None:
+            if (
+                self.type_str in ("int", "INTEGER")
+                and isinstance(m.value, (int, float))
+                and float(m.value).is_integer()
+            ):
+                return int(m.value)
+            return m.value
+        return None
 
     @property
     def max(self) -> Any:
@@ -248,6 +259,11 @@ class ColumnProfile:
 
     @property
     def null_count(self) -> int:
+        if self.null_count_val is not None:
+            return int(self.null_count_val)
+        m = self.metrics.get("null_count")
+        if m is not None and m.value is not None:
+            return int(m.value)
         return (
             int(round(self.null_pct / 100.0 * self.total_count))
             if self.total_count > 0
@@ -265,7 +281,7 @@ class ColumnProfile:
     @property
     def mean_str_len(self) -> Any:
         m = self.metrics.get("mean_len")
-        return m.value if m else 0.0
+        return m.value if m else self.mean_str_len_val
 
     @property
     def skewness(self) -> float:
@@ -293,6 +309,8 @@ class ColumnProfile:
 
     @property
     def is_constant(self) -> bool:
+        if self.valid_count == 0:
+            return False
         return self.unique_exact == 1 or self.unique_approx == 1
 
     @property
@@ -346,6 +364,22 @@ class DatasetProfile:
             object.__setattr__(self, "file_name", self.file_name.replace("\\", "/"))
 
     def to_dict(self) -> dict[str, Any]:
+        serialized_corrs = []
+        for cr in self.correlations:
+            if isinstance(cr, dict):
+                serialized_corrs.append(cr)
+            elif hasattr(cr, "col_a") and hasattr(cr, "col_b") and hasattr(cr, "r"):
+                serialized_corrs.append(
+                    {
+                        "col_a": cr.col_a,
+                        "col_b": cr.col_b,
+                        "r": cr.r,
+                        "direction": getattr(cr, "direction", ""),
+                        "strength": getattr(cr, "strength", ""),
+                    }
+                )
+            else:
+                serialized_corrs.append(str(cr))
         return {
             "file_name": self.file_name,
             "num_rows": self.num_rows,
@@ -354,7 +388,7 @@ class DatasetProfile:
                 k: m.to_dict() for k, m in self.overall_metrics.items()
             },
             "columns": [c.to_dict() for c in self.columns],
-            "correlations": self.correlations,
+            "correlations": serialized_corrs,
         }
 
     def to_json(self, indent: int = 2) -> str:
