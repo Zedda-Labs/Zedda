@@ -85,6 +85,18 @@ def generate_plan(p: Any) -> CleaningPlan:
             )
             continue
 
+        # ID-like string -> drop (matches collect_warnings/clean)
+        if type_str in ("str", "unknown") and unique_pct > 80:
+            changes.append(
+                Change(
+                    column=col_name,
+                    operation="drop",
+                    rationale=f"ID-like string column: {unique_pct:.1f}% unique > 80%",
+                    reversible=False,
+                )
+            )
+            continue
+
         # High cardinality string -> encode
         if type_str in ("str", "unknown") and unique_approx > 50:
             changes.append(
@@ -473,9 +485,9 @@ def clean(
                     col_data = df[col_name]
                     col_obj = next((c for c in p.columns if c.name == col_name), None)
                     null_count = (
-                        int(col_obj.null_count)
-                        if col_obj
-                        else int(col_data.isnull().sum())
+                        int(col_data.isnull().sum())
+                        if getattr(p, "is_sampled", False) or not col_obj
+                        else int(col_obj.null_count)
                     )
                     if col_obj and col_obj.type_str in ("int", "float"):
                         coerced_data = pd.to_numeric(col_data, errors="coerce")
@@ -574,22 +586,35 @@ def clean(
                         )
 
         # ── Compute AFTER score ─────────────────────────────────────
-        tmp = tempfile.NamedTemporaryFile(suffix=".parquet", delete=False)
-        tmp.close()
         score_after: int | None = None
+        tmp_path: str | None = None
         try:
-            _require_pyarrow()
-            import pyarrow as pa
-            import pyarrow.parquet as pq
+            try:
+                _require_pyarrow()
+                import pyarrow as pa
+                import pyarrow.parquet as pq
 
-            table = pa.Table.from_pandas(df, preserve_index=False)
-            pq.write_table(table, tmp.name)
-            p_after = _scan_wrapper(tmp.name)
+                tmp = tempfile.NamedTemporaryFile(suffix=".parquet", delete=False)
+                tmp.close()
+                tmp_path = tmp.name
+                table = pa.Table.from_pandas(df, preserve_index=False)
+                pq.write_table(table, tmp_path)
+            except (ImportError, ZeddaError):
+                # Fallback to CSV rescan when pyarrow is unavailable
+                if tmp_path:
+                    _cleanup_temp(tmp_path)
+                tmp = tempfile.NamedTemporaryFile(suffix=".csv", delete=False)
+                tmp.close()
+                tmp_path = tmp.name
+                df.to_csv(tmp_path, index=False)
+
+            p_after = _scan_wrapper(tmp_path)
             score_after = _quality_score(p_after, original_cols=cols_before)
         except Exception:
-            pass
+            score_after = None
         finally:
-            _cleanup_temp(tmp.name)
+            if tmp_path:
+                _cleanup_temp(tmp_path)
 
         if score_after is None:
             score_after = score_before
