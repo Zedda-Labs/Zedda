@@ -435,7 +435,9 @@ def _ask_pattern_c(p: Any, question: str, path: str):
         return None
     if target_col.type_str not in ("int", "float"):
         return None
-    if group_col.unique_approx is None or group_col.unique_approx > 50:  # too many groups — would produce noise
+    if (
+        group_col.unique_approx is None or group_col.unique_approx > 50
+    ):  # too many groups — would produce noise
         return None
 
     # SEC-Q: 2 GB file-size guard

@@ -1,4 +1,4 @@
-"""
+r"""
 zedda._validate — Enterprise Data Contracts & Rule-Based Validation Engine.
 
 Phase 2 / Phase 6 Feature: Declarative data quality contracts that can be embedded
@@ -147,13 +147,11 @@ def _metric_is_complete(col_profile: Any, metric_name: str, profile: Any) -> boo
         if getattr(m, "status", None) == MetricStatus.SAMPLED:
             return False
         cov = getattr(m, "coverage", None)
-        if (
+        return not (
             cov is not None
             and cov.rows_total is not None
             and cov.rows_examined < cov.rows_total
-        ):
-            return False
-        return True
+        )
     return not bool(getattr(profile, "is_sampled", False))
 
 
@@ -899,9 +897,14 @@ def validate(
             limit = _coerce_rule_number(col_rules["min_str_len"], integer=True)
             col_type_str = getattr(col_profile, "type_str", None)
             col_valid_count = getattr(col_profile, "valid_count", None)
-            if col_type_str in ("int", "float", "bool", "INTEGER", "FLOAT", "BOOLEAN") or (
-                col_valid_count is not None and col_valid_count == 0
-            ):
+            if col_type_str in (
+                "int",
+                "float",
+                "bool",
+                "INTEGER",
+                "FLOAT",
+                "BOOLEAN",
+            ) or (col_valid_count is not None and col_valid_count == 0):
                 actual_min_len = None
             else:
                 actual_min_len = getattr(col_profile, "min_str_len", None)
@@ -994,9 +997,14 @@ def validate(
             limit = _coerce_rule_number(col_rules["max_str_len"], integer=True)
             col_type_str = getattr(col_profile, "type_str", None)
             col_valid_count = getattr(col_profile, "valid_count", None)
-            if col_type_str in ("int", "float", "bool", "INTEGER", "FLOAT", "BOOLEAN") or (
-                col_valid_count is not None and col_valid_count == 0
-            ):
+            if col_type_str in (
+                "int",
+                "float",
+                "bool",
+                "INTEGER",
+                "FLOAT",
+                "BOOLEAN",
+            ) or (col_valid_count is not None and col_valid_count == 0):
                 actual_max_len = None
             else:
                 actual_max_len = getattr(col_profile, "max_str_len", None)

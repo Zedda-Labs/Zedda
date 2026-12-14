@@ -56,11 +56,16 @@ def test_clean_string_column_with_rounded_null_pct_does_not_crash(tmp_path: Path
 
 def test_clean_plan_and_executor_agree_with_warnings_on_id_like_string():
     df = pd.DataFrame(
-        {"uid": [f"user_{i:04d}" for i in range(100)], "val": [i % 3 for i in range(100)]}
+        {
+            "uid": [f"user_{i:04d}" for i in range(100)],
+            "val": [i % 3 for i in range(100)],
+        }
     )
     p = zd.scan(df)
     w_actions = {w["column"]: w["action_type"] for w in zd.collect_warnings(p)}
-    plan_ops = {c.column: c.operation for c in zd.clean.generate_plan(p).proposed_changes}
+    plan_ops = {
+        c.column: c.operation for c in zd.clean.generate_plan(p).proposed_changes
+    }
     _, exec_actions, dropped = apply_cleaning_fixes(df.copy(), p, 2)
 
     assert w_actions["uid"] == "drop"
@@ -72,7 +77,8 @@ def test_clean_plan_and_executor_agree_with_warnings_on_id_like_string():
 def test_clean_computes_score_after_without_pyarrow(tmp_path: Path, monkeypatch):
     src = tmp_path / "dirty.csv"
     src.write_text(
-        "id,val\n" + "\n".join(f"{i}," if i % 4 == 0 else f"{i},{i}" for i in range(40)),
+        "id,val\n"
+        + "\n".join(f"{i}," if i % 4 == 0 else f"{i},{i}" for i in range(40)),
         encoding="utf-8",
     )
     out = tmp_path / "clean.csv"
@@ -119,25 +125,47 @@ def test_profile_and_report_preserve_fractional_int_mean(tmp_path: Path):
 def test_validate_str_len_on_numeric_and_all_null_is_indeterminate(tmp_path: Path):
     df = pd.DataFrame({"age": [10, 20, 30]})
     vr_num = zd.validate(df, rules={"age": {"min_str_len": 3, "max_str_len": 5}})
-    assert vr_num.columns[0].rule_results["min_str_len"].status == ValidationStatus.INDETERMINATE
-    assert vr_num.columns[0].rule_results["max_str_len"].status == ValidationStatus.INDETERMINATE
+    assert (
+        vr_num.columns[0].rule_results["min_str_len"].status
+        == ValidationStatus.INDETERMINATE
+    )
+    assert (
+        vr_num.columns[0].rule_results["max_str_len"].status
+        == ValidationStatus.INDETERMINATE
+    )
 
     csv_an = tmp_path / "allnull.csv"
     csv_an.write_text("empty,ok\n,1\n,2\n,3\n", encoding="utf-8")
-    vr_an = zd.validate(str(csv_an), rules={"empty": {"min_str_len": 3, "max_str_len": 5}})
-    assert vr_an.columns[0].rule_results["min_str_len"].status == ValidationStatus.INDETERMINATE
-    assert vr_an.columns[0].rule_results["max_str_len"].status == ValidationStatus.INDETERMINATE
+    vr_an = zd.validate(
+        str(csv_an), rules={"empty": {"min_str_len": 3, "max_str_len": 5}}
+    )
+    assert (
+        vr_an.columns[0].rule_results["min_str_len"].status
+        == ValidationStatus.INDETERMINATE
+    )
+    assert (
+        vr_an.columns[0].rule_results["max_str_len"].status
+        == ValidationStatus.INDETERMINATE
+    )
 
 
 def test_validate_sampled_profile_is_indeterminate_when_sample_passes_but_fail_if_breached():
     df = pd.DataFrame({"a": list(range(1000)) + [999999]})
     p_samp = zd.scan(df, sample_size=100)
 
-    vr_pass_sample = zd.validate(None, profile=p_samp, rules={"a": {"max": 200, "max_null_pct": 0.0}})
+    vr_pass_sample = zd.validate(
+        None, profile=p_samp, rules={"a": {"max": 200, "max_null_pct": 0.0}}
+    )
     assert vr_pass_sample.indeterminate
     assert not vr_pass_sample.passed
-    assert vr_pass_sample.columns[0].rule_results["max"].status == ValidationStatus.INDETERMINATE
-    assert vr_pass_sample.columns[0].rule_results["max_null_pct"].status == ValidationStatus.INDETERMINATE
+    assert (
+        vr_pass_sample.columns[0].rule_results["max"].status
+        == ValidationStatus.INDETERMINATE
+    )
+    assert (
+        vr_pass_sample.columns[0].rule_results["max_null_pct"].status
+        == ValidationStatus.INDETERMINATE
+    )
 
     vr_fail_sample = zd.validate(None, profile=p_samp, rules={"a": {"max": 50}})
     assert vr_fail_sample.failed
@@ -170,7 +198,9 @@ def test_cpp_all_null_is_constant_false_and_csv_top_values_capped(tmp_path: Path
     lines = ["empty,cat\n"] + [f",val_{i}\n" for i in range(150)]
     csv_p.write_text("".join(lines), encoding="utf-8")
 
-    cpp_prof = zd.fasteda_core.profile(str(csv_p), False, False, 1000, False, ord(","), ord('"'), 0, "auto")
+    cpp_prof = zd.fasteda_core.profile(
+        str(csv_p), False, False, 1000, False, ord(","), ord('"'), 0, "auto"
+    )
     empty_col = cpp_prof.columns[0]
     cat_col = cpp_prof.columns[1]
     assert empty_col.is_constant is False

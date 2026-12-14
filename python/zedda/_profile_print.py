@@ -302,8 +302,12 @@ def _print_report(p: Any) -> None:
                 ci_str = f"+/-{_format_ci(stderr)}"
             else:
                 ci_str = "-"
-            min_str = _format_num(col.val_min, is_int) if col.val_min is not None else "-"
-            max_str = _format_num(col.val_max, is_int) if col.val_max is not None else "-"
+            min_str = (
+                _format_num(col.val_min, is_int) if col.val_min is not None else "-"
+            )
+            max_str = (
+                _format_num(col.val_max, is_int) if col.val_max is not None else "-"
+            )
 
             shape_str = _render_shape_descriptor(col, p.num_rows)
 
@@ -392,7 +396,9 @@ def _print_report(p: Any) -> None:
             )
             min_len_str = (
                 str(col.min_str_len)
-                if has_valid and col.min_str_len is not None and col.min_str_len < 1000000
+                if has_valid
+                and col.min_str_len is not None
+                and col.min_str_len < 1000000
                 else "-"
             )
             max_len_str = (
