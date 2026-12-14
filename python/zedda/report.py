@@ -1,39 +1,3 @@
-# SEC-P05: XSS Prevention Template for HTML Reports
-#
-# When implementing HTML report generation, follow this pattern to prevent
-# Cross-Site Scripting (XSS) via malicious column names in CSV files:
-#
-# 1. ALWAYS HTML-ESCAPE column names before embedding in HTML:
-#    from html import escape
-#    safe_name = escape(col.name, quote=True)
-#
-# 2. USE TEMPLATE ENGINES with auto-escaping (preferred):
-#    from jinja2 import Environment, select_autoescape
-#    env = Environment(autoescape=select_autoescape(['html']))
-#
-# 3. NEVER interpolate raw strings into HTML:
-#    # BAD:  f"<td>{col.name}</td>"
-#    # GOOD: f"<td>{escape(col.name)}</td>"
-#
-# 4. SANITIZE CSS class names derived from column names:
-#    import re
-#    safe_class = re.sub(r'[^a-zA-Z0-9_-]', '_', col.name)
-#
-# Example safe render function:
-#
-#    from html import escape
-#
-#    def render_html(profile) -> str:
-#        rows = []
-#        for col in profile.columns:
-#            rows.append(
-#                f"<tr><td>{escape(col.name)}</td>"
-#                f"<td>{escape(col.type_str)}</td>"
-#                f"<td>{col.null_pct:.1f}%</td></tr>"
-#            )
-#        return HTML_TEMPLATE.format(rows="\n".join(rows))
-
-
 # ─────────────────────────────────────────────────────────────────
 #  zd.report() — Self-Contained HTML EDA Report
 #
@@ -318,8 +282,7 @@ def _render_column_row(idx: int, col) -> str:
 
     # Mean display
     if is_numeric:
-        is_int = col.type_str == "int"
-        mean_str = _esc(_fmt(col.mean, is_int)) if col.mean is not None else "&mdash;"
+        mean_str = _esc(_fmt(col.mean, False)) if col.mean is not None else "&mdash;"
     else:
         mean_str = "&mdash;"
 
@@ -338,14 +301,15 @@ def _render_column_row(idx: int, col) -> str:
         min_label = "min"
         max_label = "max"
     else:
+        has_valid = getattr(col, "valid_count", 0) > 0
         min_str = (
             _esc(str(col.min_str_len))
-            if col.min_str_len is not None and col.min_str_len < 1000000
+            if has_valid and col.min_str_len is not None and col.min_str_len < 1000000
             else "&mdash;"
         )
         max_str = (
             _esc(str(col.max_str_len))
-            if col.max_str_len is not None and col.max_str_len > 0
+            if has_valid and col.max_str_len is not None
             else "&mdash;"
         )
         min_label = "min len"
