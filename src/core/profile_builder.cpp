@@ -167,15 +167,6 @@ static void parse_fields_sv(
     parse_fields_sv(line, len, delim, quote, escape, fields, tls_arena);
 }
 
-// Overload preserving the 4-argument signature (no escape unescape).
-static void parse_fields_sv(
-    const char* line, size_t len,
-    char delim, char quote,
-    std::vector<std::string_view>& fields)
-{
-    parse_fields_sv(line, len, delim, quote, '\0', fields);
-}
-
 // ─────────────────────────────────────────────────────────────────
 //  ThreadResult — holds one worker thread's partial results
 // ─────────────────────────────────────────────────────────────────
@@ -826,6 +817,7 @@ DatasetProfile ProfileBuilder::build(bool is_sampled, int64_t sample_size, bool 
         if (has_embedded_newlines) {
             num_threads = 1;
             fprintf(stderr, "[zedda info] Embedded newlines detected in quotes: falling back to single-threaded scan for correctness.\n");
+            fflush(stderr);
         } else {
             safe_boundaries.push_back(actual_file_size);
             num_threads = static_cast<int>(safe_boundaries.size()) - 1;
@@ -1140,6 +1132,7 @@ ColumnProfile ProfileBuilder::make_column_profile(
                 cp.exact_int_min = acc.exact_int_min;
                 cp.exact_int_max = acc.exact_int_max;
                 cp.exact_int_sum = acc.exact_int_sum;
+                cp.exact_int_sum_overflowed = acc.exact_int_sum_overflowed;
             }
         }
     }
@@ -1153,8 +1146,6 @@ ColumnProfile ProfileBuilder::make_column_profile(
     }
 
     cp.has_high_nulls      = cp.null_pct > 20.0;
-    cp.is_constant         = cp.unique_approx <= 1;
-    cp.is_high_cardinality = cp.unique_pct > 90.0;
 
     // ── Histogram bins (numeric cols, from merged reservoir) ───
     // Reservoir contains up to 512*N_THREADS values collected during
@@ -1189,6 +1180,12 @@ ColumnProfile ProfileBuilder::make_column_profile(
         cp.exact_unique_valid = true;
         // Override HLL estimate with exact count
         cp.unique_approx = cp.unique_exact;
+        cp.unique_pct = (acc.valid_count > 0)
+            ? 100.0 * static_cast<double>(cp.unique_exact) / acc.valid_count
+            : 0.0;
+        if (cp.top_values.size() > 100) {
+            cp.top_values.resize(100);
+        }
     }
 
     // ── Exact numeric unique count ──────────────────────
@@ -1231,6 +1228,9 @@ ColumnProfile ProfileBuilder::make_column_profile(
             }
         }
     }
+
+    cp.is_constant         = (cp.valid_count > 0) && (cp.unique_approx == 1);
+    cp.is_high_cardinality = cp.unique_pct > 90.0;
 
     return cp;
 }
