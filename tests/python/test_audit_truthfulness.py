@@ -206,3 +206,19 @@ def test_cpp_all_null_is_constant_false_and_csv_top_values_capped(tmp_path: Path
     assert empty_col.is_constant is False
     assert len(cat_col.top_values) == 100
     assert cat_col.distinct_overflowed is True
+
+
+def test_sampled_parquet_null_count_uses_footer_override(tmp_path: Path):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+
+    pq_p = tmp_path / "sampled_footer.parquet"
+    df = pd.DataFrame({"a": [1.0, None] * 1000})
+    pq.write_table(pa.Table.from_pandas(df), pq_p, row_group_size=100)
+
+    p = zd.scan(str(pq_p), sample_size=200)
+    col = p.columns[0]
+    assert p.is_sampled is True
+    assert col.null_pct == pytest.approx(50.0)
+    assert col.null_count == 1000
+    assert col.non_null_count == 1000

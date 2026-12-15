@@ -259,11 +259,11 @@ class ColumnProfile:
 
     @property
     def null_count(self) -> int:
-        if self.null_count_val is not None:
-            return int(self.null_count_val)
         m = self.metrics.get("null_count")
         if m is not None and m.value is not None:
             return int(m.value)
+        if self.null_count_val is not None:
+            return int(self.null_count_val)
         return (
             int(round(self.null_pct / 100.0 * self.total_count))
             if self.total_count > 0
