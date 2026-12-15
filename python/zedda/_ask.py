@@ -435,7 +435,9 @@ def _ask_pattern_c(p: Any, question: str, path: str):
         return None
     if target_col.type_str not in ("int", "float"):
         return None
-    if group_col.unique_approx > 50:  # too many groups — would produce noise
+    if (
+        group_col.unique_approx is None or group_col.unique_approx > 50
+    ):  # too many groups — would produce noise
         return None
 
     # SEC-Q: 2 GB file-size guard
@@ -449,8 +451,8 @@ def _ask_pattern_c(p: Any, question: str, path: str):
         answer = (
             f"This dataset is too large for an inline groupby analysis "
             f"(file is {file_bytes / 1024**3:.1f} GB).\n"
-            f"Try: zd.ask(path, question) after sampling with "
-            f"zd._scan_wrapper(path, sample_size=1_000_000)."
+            f"Try loading a subset into a DataFrame first (e.g. pd.read_csv(path, nrows=1_000_000)) "
+            f"and passing it to zd.ask(df, question)."
         )
         return answer, False, {}
 
@@ -540,10 +542,7 @@ def _ask_pattern_c(p: Any, question: str, path: str):
             )
             break
     if not corr_note:
-        corr_note = (
-            f"'{group_col.name}' appears to be a useful feature "
-            f"for predicting '{target_col.name}'."
-        )
+        corr_note = ""
 
     n_groups = len(result)
     answer = (

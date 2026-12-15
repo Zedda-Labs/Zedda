@@ -34,7 +34,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any
 
-from ._models import RuleResult, ValidationStatus
+from ._models import MetricStatus, RuleResult, ValidationStatus
 
 
 _MAX_REGEX_LEN = 1000
@@ -138,6 +138,21 @@ def _compile_safe_regex(pattern: Any) -> re.Pattern[str]:
             "regex pattern contains nested unbounded quantifiers (potential ReDoS)"
         )
     return re.compile(pattern)
+
+
+def _metric_is_complete(col_profile: Any, metric_name: str, profile: Any) -> bool:
+    """Return True if *metric_name* has full, non-sampled row coverage."""
+    m = getattr(col_profile, "metrics", {}).get(metric_name)
+    if m is not None:
+        if getattr(m, "status", None) == MetricStatus.SAMPLED:
+            return False
+        cov = getattr(m, "coverage", None)
+        return not (
+            cov is not None
+            and cov.rows_total is not None
+            and cov.rows_examined < cov.rows_total
+        )
+    return not bool(getattr(profile, "is_sampled", False))
 
 
 def _record_invalid_rule(
@@ -463,6 +478,27 @@ def validate(
                     status=ValidationStatus.INDETERMINATE,
                     reason="Missing null_pct metric in profile",
                 )
+            elif not _metric_is_complete(col_profile, "null_pct", profile):
+                indeterminate_rules += 1
+                col_passed = False
+                if col_status != ValidationStatus.FAIL:
+                    col_status = ValidationStatus.INDETERMINATE
+                breaches.append(
+                    RuleBreachDetail(
+                        column=col_name,
+                        rule="max_null_pct",
+                        expected=f"≤ {limit:.1f}%",
+                        actual=f"sampled null_pct ({actual_pct:.2f}%)",
+                        severity="INDETERMINATE",
+                        status=ValidationStatus.INDETERMINATE,
+                        reason="Null rate is from a sampled scan; full population not examined",
+                    )
+                )
+                rule_results["max_null_pct"] = RuleResult(
+                    evaluated=False,
+                    status=ValidationStatus.INDETERMINATE,
+                    reason="Null rate is from a sampled scan; full population not examined",
+                )
             elif actual_pct > limit:
                 failed_rules += 1
                 col_passed = False
@@ -551,6 +587,27 @@ def validate(
                     status=ValidationStatus.FAIL,
                     reason=f"min value {actual_min} < {limit}",
                 )
+            elif not _metric_is_complete(col_profile, "min", profile):
+                indeterminate_rules += 1
+                col_passed = False
+                if col_status != ValidationStatus.FAIL:
+                    col_status = ValidationStatus.INDETERMINATE
+                breaches.append(
+                    RuleBreachDetail(
+                        column=col_name,
+                        rule="min",
+                        expected=f">= {limit}",
+                        actual=f"sampled min {actual_min} (full population not proven)",
+                        severity="INDETERMINATE",
+                        status=ValidationStatus.INDETERMINATE,
+                        reason="Minimum observed in sample satisfies rule, but full population was not examined",
+                    )
+                )
+                rule_results["min"] = RuleResult(
+                    evaluated=False,
+                    status=ValidationStatus.INDETERMINATE,
+                    reason="Minimum observed in sample satisfies rule, but full population was not examined",
+                )
             else:
                 passed_rules += 1
                 rule_results["min"] = RuleResult(
@@ -617,6 +674,27 @@ def validate(
                     evaluated=True,
                     status=ValidationStatus.FAIL,
                     reason=f"max value {actual_max} > {limit}",
+                )
+            elif not _metric_is_complete(col_profile, "max", profile):
+                indeterminate_rules += 1
+                col_passed = False
+                if col_status != ValidationStatus.FAIL:
+                    col_status = ValidationStatus.INDETERMINATE
+                breaches.append(
+                    RuleBreachDetail(
+                        column=col_name,
+                        rule="max",
+                        expected=f"<= {limit}",
+                        actual=f"sampled max {actual_max} (full population not proven)",
+                        severity="INDETERMINATE",
+                        status=ValidationStatus.INDETERMINATE,
+                        reason="Maximum observed in sample satisfies rule, but full population was not examined",
+                    )
+                )
+                rule_results["max"] = RuleResult(
+                    evaluated=False,
+                    status=ValidationStatus.INDETERMINATE,
+                    reason="Maximum observed in sample satisfies rule, but full population was not examined",
                 )
             else:
                 passed_rules += 1
@@ -817,7 +895,19 @@ def validate(
         if "min_str_len" in col_rules:
             total_rules += 1
             limit = _coerce_rule_number(col_rules["min_str_len"], integer=True)
-            actual_min_len = getattr(col_profile, "min_str_len", None)
+            col_type_str = getattr(col_profile, "type_str", None)
+            col_valid_count = getattr(col_profile, "valid_count", None)
+            if col_type_str in (
+                "int",
+                "float",
+                "bool",
+                "INTEGER",
+                "FLOAT",
+                "BOOLEAN",
+            ) or (col_valid_count is not None and col_valid_count == 0):
+                actual_min_len = None
+            else:
+                actual_min_len = getattr(col_profile, "min_str_len", None)
             if limit is None:
                 failed_rules += 1
                 col_passed = False
@@ -873,6 +963,27 @@ def validate(
                     status=ValidationStatus.FAIL,
                     reason=f"min_str_len {actual_min_len} < {limit}",
                 )
+            elif not _metric_is_complete(col_profile, "min_len", profile):
+                indeterminate_rules += 1
+                col_passed = False
+                if col_status != ValidationStatus.FAIL:
+                    col_status = ValidationStatus.INDETERMINATE
+                breaches.append(
+                    RuleBreachDetail(
+                        column=col_name,
+                        rule="min_str_len",
+                        expected=f">= {limit} chars",
+                        actual=f"sampled min_str_len {actual_min_len} (full population not proven)",
+                        severity="INDETERMINATE",
+                        status=ValidationStatus.INDETERMINATE,
+                        reason="Sample string length satisfies rule, but full population was not examined",
+                    )
+                )
+                rule_results["min_str_len"] = RuleResult(
+                    evaluated=False,
+                    status=ValidationStatus.INDETERMINATE,
+                    reason="Sample string length satisfies rule, but full population was not examined",
+                )
             else:
                 passed_rules += 1
                 rule_results["min_str_len"] = RuleResult(
@@ -884,7 +995,19 @@ def validate(
         if "max_str_len" in col_rules:
             total_rules += 1
             limit = _coerce_rule_number(col_rules["max_str_len"], integer=True)
-            actual_max_len = getattr(col_profile, "max_str_len", None)
+            col_type_str = getattr(col_profile, "type_str", None)
+            col_valid_count = getattr(col_profile, "valid_count", None)
+            if col_type_str in (
+                "int",
+                "float",
+                "bool",
+                "INTEGER",
+                "FLOAT",
+                "BOOLEAN",
+            ) or (col_valid_count is not None and col_valid_count == 0):
+                actual_max_len = None
+            else:
+                actual_max_len = getattr(col_profile, "max_str_len", None)
             if limit is None:
                 failed_rules += 1
                 col_passed = False
@@ -939,6 +1062,27 @@ def validate(
                     evaluated=True,
                     status=ValidationStatus.FAIL,
                     reason=f"max_str_len {actual_max_len} > {limit}",
+                )
+            elif not _metric_is_complete(col_profile, "max_len", profile):
+                indeterminate_rules += 1
+                col_passed = False
+                if col_status != ValidationStatus.FAIL:
+                    col_status = ValidationStatus.INDETERMINATE
+                breaches.append(
+                    RuleBreachDetail(
+                        column=col_name,
+                        rule="max_str_len",
+                        expected=f"<= {limit} chars",
+                        actual=f"sampled max_str_len {actual_max_len} (full population not proven)",
+                        severity="INDETERMINATE",
+                        status=ValidationStatus.INDETERMINATE,
+                        reason="Sample string length satisfies rule, but full population was not examined",
+                    )
+                )
+                rule_results["max_str_len"] = RuleResult(
+                    evaluated=False,
+                    status=ValidationStatus.INDETERMINATE,
+                    reason="Sample string length satisfies rule, but full population was not examined",
                 )
             else:
                 passed_rules += 1

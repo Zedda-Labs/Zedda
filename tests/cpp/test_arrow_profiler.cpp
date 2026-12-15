@@ -133,10 +133,15 @@ static void test_column_count_mismatch_throws() {
         threw = true;
         // Verify error message mentions the expected/actual counts
         std::string msg = e.what();
-        assert(msg.find("3") != std::string::npos);
-        assert(msg.find("5") != std::string::npos);
+        if (msg.find("3") == std::string::npos || msg.find("5") == std::string::npos) {
+            fprintf(stderr, "Expected '3' and '5' in mismatch message: %s\n", msg.c_str());
+            std::abort();
+        }
     }
-    assert(threw && "Expected runtime_error for column count mismatch");
+    if (!threw) {
+        fprintf(stderr, "Expected runtime_error for column count mismatch\n");
+        std::abort();
+    }
 
     printf("PASS\n");
 }
@@ -164,7 +169,10 @@ static void test_mismatched_schema_and_array_throws() {
             reinterpret_cast<uintptr_t>(&array4.root)
         );
     } catch (const std::runtime_error&) { threw1 = true; }
-    assert(threw1 && "Expected runtime_error for array having too many columns");
+    if (!threw1) {
+        fprintf(stderr, "Expected runtime_error for array having too many columns\n");
+        std::abort();
+    }
 
     // Third batch: schema says 3, but array has 2 columns (too few)
     TestArray array2(2, 5);
@@ -175,7 +183,10 @@ static void test_mismatched_schema_and_array_throws() {
             reinterpret_cast<uintptr_t>(&array2.root)
         );
     } catch (const std::runtime_error&) { threw2 = true; }
-    assert(threw2 && "Expected runtime_error for array having too few columns");
+    if (!threw2) {
+        fprintf(stderr, "Expected runtime_error for array having too few columns\n");
+        std::abort();
+    }
 
     printf("PASS\n");
 }
@@ -212,7 +223,10 @@ static void test_null_pointer_throws() {
     } catch (const std::runtime_error&) {
         threw = true;
     }
-    assert(threw && "Expected runtime_error for null pointers");
+    if (!threw) {
+        fprintf(stderr, "Expected runtime_error for null pointers\n");
+        std::abort();
+    }
 
     printf("PASS\n");
 }
@@ -427,6 +441,7 @@ int main() {
     test_multiple_same_schema_batches();
     test_unsupported_format_is_reported();
     test_large_integer_identity_is_exact();
+    test_integer_cardinality_cap_and_memory_bounded();
     test_wide_correlate_flag();
     test_small_int_correlations_and_binary();
     printf("All arrow_profiler tests passed.\n");

@@ -296,14 +296,18 @@ def _print_report(p: Any) -> None:
                 null_cell.stylize("green")
 
             is_int = col.type_str == "int"
-            mean_str = _format_num(col.mean, is_int)
+            mean_str = _format_num(col.mean, False) if col.mean is not None else "-"
             if p.is_sampled and col.non_null_count > 1:
                 stderr = 1.96 * col.stddev / math.sqrt(col.non_null_count)
                 ci_str = f"+/-{_format_ci(stderr)}"
             else:
                 ci_str = "-"
-            min_str = _format_num(col.val_min, is_int)
-            max_str = _format_num(col.val_max, is_int)
+            min_str = (
+                _format_num(col.val_min, is_int) if col.val_min is not None else "-"
+            )
+            max_str = (
+                _format_num(col.val_max, is_int) if col.val_max is not None else "-"
+            )
 
             shape_str = _render_shape_descriptor(col, p.num_rows)
 
@@ -384,9 +388,24 @@ def _print_report(p: Any) -> None:
             else:
                 null_cell.stylize("green")
 
-            mean_len_str = f"{col.mean_str_len:.1f}" if col.mean_str_len > 0 else "-"
-            min_len_str = str(col.min_str_len) if col.min_str_len < 1000000 else "-"
-            max_len_str = str(col.max_str_len) if col.max_str_len > 0 else "-"
+            has_valid = getattr(col, "valid_count", 0) > 0
+            mean_len_str = (
+                f"{col.mean_str_len:.1f}"
+                if has_valid and col.mean_str_len is not None
+                else "-"
+            )
+            min_len_str = (
+                str(col.min_str_len)
+                if has_valid
+                and col.min_str_len is not None
+                and col.min_str_len < 1000000
+                else "-"
+            )
+            max_len_str = (
+                str(col.max_str_len)
+                if has_valid and col.max_str_len is not None
+                else "-"
+            )
 
             top_vals = getattr(col, "top_values", [])
             if top_vals:
@@ -499,8 +518,8 @@ def _print_plain(p: Any) -> None:
     print("-" * 52)
     for col in p.columns:
         mean_s = (
-            _format_num(col.mean, col.type_str == "int")
-            if col.type_str in ("int", "float")
+            _format_num(col.mean, False)
+            if col.type_str in ("int", "float") and col.mean is not None
             else "-"
         )
         col_name = col.name if len(col.name) <= 12 else col.name[:10] + ".."

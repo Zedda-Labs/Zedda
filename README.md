@@ -84,7 +84,9 @@ zd.profile("data.csv")
 
 # 2. Silent programmatic scan for pipelines & CI/CD
 profile = zd.scan("data.csv")
-print(f"{profile.num_rows:,} rows, {profile.num_cols} cols, {profile.overall_null_pct:.1f}% nulls")
+print(
+    f"{profile.num_rows:,} rows, {profile.num_cols} cols, {profile.overall_null_pct:.1f}% nulls"
+)
 
 # 3. Validate a data contract (CI/CD gate)
 contract = zd.validate(
@@ -558,7 +560,9 @@ import zedda as zd
 plan = zd.clean("raw_customers.csv")
 print(f"Proposed {len(plan.proposed_changes)} changes (dry_run={plan.dry_run})")
 
-cleaned_df = zd.clean("raw_customers.csv", output="clean_customers.csv", dry_run=False, approved=True)
+cleaned_df = zd.clean(
+    "raw_customers.csv", output="clean_customers.csv", dry_run=False, approved=True
+)
 ```
 
 ---

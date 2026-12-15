@@ -277,12 +277,49 @@ def info(
         )
     )
 
-    # Quick row count — use binary mode to handle mixed line endings correctly
+    # Quick row count — dispatch by format instead of counting '\n' bytes in binary files
     console.print("[dim]Counting rows...[/dim]", end="\r")
     try:
-        with open(path, "rb") as f:
-            rows = sum(1 for _ in f) - 1  # subtract header
-        console.print(f"[bold]Rows:[/bold]  [green]{rows:,}[/green]          ")
+        ext = p.suffix.lower()
+        rows: int | None = None
+        if ext in (".parquet", ".pq"):
+            try:
+                import pyarrow.parquet as pq
+
+                rows = pq.ParquetFile(path).metadata.num_rows
+            except ImportError:
+                console.print(
+                    "[dim]Row count requires pyarrow for Parquet files (pip install zedda[parquet]).[/dim]"
+                )
+        elif ext in (".arrow", ".ipc"):
+            try:
+                import pyarrow as pa
+                import pyarrow.ipc as ipc
+
+                with pa.OSFile(path, "rb") as f:
+                    rows = ipc.open_file(f).read_all().num_rows
+            except ImportError:
+                console.print(
+                    "[dim]Row count requires pyarrow for Arrow IPC files (pip install zedda[parquet]).[/dim]"
+                )
+        elif ext == ".feather":
+            try:
+                import pyarrow.feather as feather
+
+                rows = feather.read_table(path).num_rows
+            except ImportError:
+                console.print(
+                    "[dim]Row count requires pyarrow for Feather files (pip install zedda[parquet]).[/dim]"
+                )
+        else:
+            from zedda._scan import count_lines
+
+            line_count = count_lines(path)
+            if line_count is not None:
+                rows = max(0, line_count - 1)  # subtract header
+
+        if rows is not None:
+            console.print(f"[bold]Rows:[/bold]  [green]{rows:,}[/green]          ")
     except Exception as e:
         console.print(f"[dim]Row count failed: {e}[/dim]")
 
