@@ -145,3 +145,44 @@ def load_dataframe(source: Any, columns: list[str] | None = None):
         return feather.read_table(resolved_str, columns=columns).to_pandas()
 
     raise ZeddaError(f"Unsupported format: {ext}")
+
+
+def save_dataframe(
+    df: Any, target: str | Path, *, ext_override: str | None = None
+) -> None:
+    """Write a pandas DataFrame cleanly matching its target file format."""
+    path_str = str(target)
+    ext = (ext_override if ext_override is not None else Path(path_str).suffix).lower()
+
+    if ext in (".csv", ".txt"):
+        df.to_csv(path_str, index=False)
+        return
+    if ext == ".tsv":
+        df.to_csv(path_str, sep="\t", index=False)
+        return
+    if ext in (".parquet", ".pq"):
+        require_pyarrow()
+        df.to_parquet(path_str, index=False)
+        return
+    if ext in (".arrow", ".ipc"):
+        require_pyarrow()
+        import pyarrow as pa
+        import pyarrow.ipc as ipc
+
+        table = pa.Table.from_pandas(df, preserve_index=False)
+        with (
+            pa.OSFile(path_str, "wb") as sink,
+            ipc.new_file(sink, table.schema) as writer,
+        ):
+            writer.write_table(table)
+        return
+    if ext == ".feather":
+        require_pyarrow()
+        import pyarrow as pa
+        import pyarrow.feather as feather
+
+        table = pa.Table.from_pandas(df, preserve_index=False)
+        feather.write_feather(table, path_str)
+        return
+
+    raise ZeddaError(f"Unsupported output format: '{ext}'")
