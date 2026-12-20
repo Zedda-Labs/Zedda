@@ -131,18 +131,11 @@ class CSVAdapter(InputAdapter):
                     sniffer = csv.Sniffer()
                     if sample:
                         dialect = sniffer.sniff(sample, delimiters=",\t;|:")
-                        if self._requested_delimiter is None and dialect.delimiter in (
-                            ",",
-                            "\t",
-                            ";",
-                            "|",
-                            ":",
-                        ):
+                        if dialect.delimiter in (",", "\t", ";", "|", ":"):
                             self._delimiter = dialect.delimiter
-                        if self._requested_quotechar is None and dialect.quotechar:
+                        if dialect.quotechar:
                             self._quotechar = dialect.quotechar
-                        if self._requested_escapechar is None:
-                            self._escapechar = dialect.escapechar or "\0"
+                        self._escapechar = dialect.escapechar or "\0"
             except Exception:
                 pass  # fallback to defaults
 
