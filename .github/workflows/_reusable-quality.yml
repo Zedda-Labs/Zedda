@@ -49,8 +49,7 @@ jobs:
       - run: pip install mypy types-requests
 
       - name: Run mypy
-        run: mypy python/zedda/ --ignore-missing-imports
-        continue-on-error: true  # TODO: make blocking once mypy baseline established
+        run: mypy -p zedda
 
   benchmark:
     name: Benchmark
