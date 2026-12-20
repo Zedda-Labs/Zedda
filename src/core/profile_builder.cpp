@@ -564,8 +564,8 @@ static void do_thread_work(
             return;
         }
 
-        if (len == 0 && pos < file_size && (!has_embedded_newlines || line_start[0] == '\n')) {
-            // It was an empty line
+        if (len == 0) {
+            // Skip empty / blank lines (including trailing blank lines at EOF and CRLF blank lines)
             continue;
         }
 

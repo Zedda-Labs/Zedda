@@ -432,10 +432,14 @@ inline std::vector<std::string> extract_top_doubles(
     const size_t total = set.size();
     char buf[512];
     for (double v : set) {
-        int n = std::snprintf(buf, sizeof(buf), "%f", v);
+        if (v == 0.0) v = 0.0;  // avoid "-0"
+        int n = std::snprintf(buf, sizeof(buf), "%.15g", v);
         std::string tmp;
         std::string_view sv;
-        if (n >= 0 && static_cast<size_t>(n) < sizeof(buf)) {
+        if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) {
+            for (int k = 0; k < n; ++k) {
+                if (buf[k] == ',') buf[k] = '.';
+            }
             sv = std::string_view(buf, static_cast<size_t>(n));
         } else {
             tmp = std::to_string(v);

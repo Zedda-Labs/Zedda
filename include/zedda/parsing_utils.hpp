@@ -34,12 +34,17 @@ namespace zedda {
 static inline bool fast_atoi64(const char* s, size_t len, int64_t& out, uint64_t& out_u, bool& is_unsigned) {
     if (len == 0) return false;
     size_t start = 0;
+    while (start < len && std::isspace(static_cast<unsigned char>(s[start]))) {
+        ++start;
+    }
+    if (start == len) return false;
+
     bool negative = false;
-    if (s[0] == '-') {
+    if (s[start] == '-') {
         negative = true;
-        start = 1;
-    } else if (s[0] == '+') {
-        start = 1;
+        ++start;
+    } else if (s[start] == '+') {
+        ++start;
     }
     
     // Strip trailing whitespace
@@ -257,6 +262,12 @@ static inline bool fast_looks_like_datetime(const char* s, size_t len) {
 //  fast_detect_type — infer ColumnType from char* (no alloc)
 // ─────────────────────────────────────────────────────────────────────────────
 static inline ColumnType fast_detect_type(const char* s, size_t len) {
+    size_t lead = 0;
+    while (lead < len && std::isspace(static_cast<unsigned char>(s[lead]))) ++lead;
+    size_t trail = len;
+    while (trail > lead && std::isspace(static_cast<unsigned char>(s[trail - 1]))) --trail;
+    s += lead;
+    len = trail - lead;
     if (len == 0) return ColumnType::UNKNOWN;
 
     // Boolean literals

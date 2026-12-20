@@ -62,6 +62,7 @@ void append_utf8(std::string& out, uint32_t codepoint) {
     } else {
         out.push_back(static_cast<char>(0xf0 | (codepoint >> 18)));
         out.push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
         out.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
     }
 }

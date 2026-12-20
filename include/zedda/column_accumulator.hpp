@@ -579,6 +579,16 @@ public:
         }
 
         // ── Merge distinct string values ────────────────────────
+        // If either non-empty chunk was BOOLEAN and the merged type is STRING/DATETIME,
+        // boolean chunks didn't retain raw string tokens — mark distinct_overflowed
+        // rather than reporting an incomplete set as unique_exact.
+        if (type == ColumnType::STRING || type == ColumnType::DATETIME) {
+            if ((orig_type == ColumnType::BOOLEAN && nA > 0)
+                || (o.type == ColumnType::BOOLEAN && nB > 0)) {
+                distinct_overflowed = true;
+                distinct_values.clear();
+            }
+        }
         if (!distinct_overflowed && !o.distinct_overflowed) {
             for (std::string_view sv : o.distinct_values) {
                 distinct_values.insert(sv);
@@ -591,6 +601,29 @@ public:
         } else {
             distinct_overflowed = true;
             distinct_values.clear();
+        }
+
+        // Preserve BOOLEAN exact {0,1} values when merging with INTEGER
+        if (type == ColumnType::INTEGER) {
+            if (orig_type == ColumnType::BOOLEAN && nA > 0 && !exact_integer_overflowed) {
+                if (!exact_numeric_overflowed) {
+                    for (double v : exact_numeric_values) {
+                        exact_int_values.insert(static_cast<int64_t>(v));
+                    }
+                    exact_numeric_values.clear();
+                } else {
+                    exact_integer_overflowed = true;
+                }
+            }
+            if (o.type == ColumnType::BOOLEAN && nB > 0 && !exact_integer_overflowed) {
+                if (!o.exact_numeric_overflowed) {
+                    for (double v : o.exact_numeric_values) {
+                        exact_int_values.insert(static_cast<int64_t>(v));
+                    }
+                } else {
+                    exact_integer_overflowed = true;
+                }
+            }
         }
 
         // Task 2.9 / FIX C-3: Statistically unbiased reservoir merge

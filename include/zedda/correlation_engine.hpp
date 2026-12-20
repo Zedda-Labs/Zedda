@@ -102,9 +102,13 @@ struct ColumnPairAccumulator {
         // Welford covariance / variance — always non-negative for c_xx/c_yy.
         if (c_xx <= 0.0 || c_yy <= 0.0) return 0.0;  // constant column
 
-        double den = std::sqrt(c_xx * c_yy);
-        if (den < 1e-10) return 0.0;
-        return c_xy / den;
+        double den = std::sqrt(c_xx) * std::sqrt(c_yy);
+        if (den <= 0.0 || !std::isfinite(den)) return 0.0;
+        double r = c_xy / den;
+        if (!std::isfinite(r)) return 0.0;
+        if (r > 1.0) return 1.0;
+        if (r < -1.0) return -1.0;
+        return r;
     }
 };
 
