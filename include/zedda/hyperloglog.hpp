@@ -5,6 +5,7 @@
 #include <cmath>
 #include <string>
 #include <string_view>
+#include "zedda/flat_hash_sets.hpp"
 
 namespace zedda {
 
@@ -67,6 +68,10 @@ public:
 
     void add(uint64_t value) {
         uint64_t h = hash_uint(value);
+        insert_hash(h);
+    }
+
+    inline void add_hash(uint64_t h) {
         insert_hash(h);
     }
 
@@ -149,8 +154,9 @@ private:
         }
     }
 
+public:
     // ─────────────────────────────────────────────────────────────
-    //  Hash functions
+    //  Hash functions (exposed so FlatSet + HLL share a single hash pass)
     //  Using MurmurHash3 finalizer (fast, good avalanche)
     // ─────────────────────────────────────────────────────────────
     static uint64_t murmurmix64(uint64_t h) {
@@ -178,15 +184,11 @@ private:
         return murmurmix64(v ^ 0x554E5349474E4544ULL);
     }
 
-    // FNV-1a 64-bit for strings (fast, minimal collisions)
-    static uint64_t hash_string(std::string_view s) {
-        uint64_t h = 14695981039346656037ULL;
-        for (unsigned char c : s) {
-            h ^= c;
-            h *= 1099511628211ULL;
-        }
-        return murmurmix64(h);
+    static uint64_t hash_string(std::string_view s) noexcept {
+        return hash_string_fnv_mix64(s);
     }
+
+private:
 
     // Portable leading-zero count (replaces __builtin_clzll)
     static int leading_zeros64(uint64_t x) {

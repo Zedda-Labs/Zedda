@@ -6,9 +6,9 @@
 #include <string_view>
 #include <limits>
 #include <algorithm>
-#include <unordered_set>
 #include <vector>
 #include <cstring>
+#include "zedda/flat_hash_sets.hpp"
 
 namespace zedda {
 
@@ -102,44 +102,19 @@ struct ColumnAccumulator {
     uint64_t prng_state = 0x853c49e6748fea9bULL; // LCG state
 
     // ── Distinct string values (string / datetime cols) ────────
-    // Tracks distinct values for low-cardinality string columns.
-    // Once size hits DISTINCT_VALUES_CAP the set is cleared and
-    // distinct_overflowed is set — memory freed immediately.
+    // Contiguous byte-arena hash set supporting zero-alloc string_view lookups.
     static constexpr size_t DISTINCT_VALUES_CAP = 100'000;
-    static constexpr size_t SMALL_CARD_CAP = 64;
-    std::vector<std::string> small_distinct_values;
-    std::unordered_set<std::string> distinct_values;
+    FlatStringSet distinct_values;
     bool distinct_overflowed = false;
 
-    void flush_distinct() {
-        if (!small_distinct_values.empty() && !distinct_overflowed) {
-            for (auto& s : small_distinct_values) {
-                distinct_values.insert(std::move(s));
-            }
-            small_distinct_values.clear();
-        }
-    }
+    void flush_distinct() const noexcept {}
 
     // ── Exact numeric unique tracking ────────────────────────
     // For int/float cols, track exact distinct values to fix the
     // HyperLogLog overcount on small datasets.
     static constexpr size_t EXACT_NUMERIC_CAP = 100'000;
 
-    // FIX C-2 / BN-4: Custom hash for double to avoid std::hash collisions on adjacent integers.
-    struct DoubleHash {
-        std::size_t operator()(double v) const {
-            if (v == 0.0) v = 0.0;  // Canonicalize -0.0 to +0.0
-            uint64_t x;
-            std::memcpy(&x, &v, sizeof(double));
-            x ^= x >> 33;
-            x *= 0xff51afd7ed558ccdULL;
-            x ^= x >> 33;
-            x *= 0xc4ceb9fe1a85ec53ULL;
-            x ^= x >> 33;
-            return static_cast<std::size_t>(x);
-        }
-    };
-    std::unordered_set<double, DoubleHash> exact_numeric_values;
+    FlatScalarSet<double> exact_numeric_values;
     bool exact_numeric_overflowed = false;
 
     // ── Exact int64/uint64 tracking ──────────────────────────────
@@ -151,8 +126,8 @@ struct ColumnAccumulator {
 
     // Preserve 64-bit integer identity independently of double-backed
     // statistics and histogram state.
-    std::unordered_set<int64_t> exact_int_values;
-    std::unordered_set<uint64_t> exact_uint_values;
+    FlatScalarSet<int64_t> exact_int_values;
+    FlatScalarSet<uint64_t> exact_uint_values;
     bool exact_integer_overflowed = false;
 
 private:
@@ -182,14 +157,22 @@ private:
             M3 += term1 * delta_n * (dn - 2.0) - 3.0 * delta_n * old_M2;
         }
 
-        // Task 2.9: Deterministic representative sampling (Algorithm R)
+        // Task 2.9: Deterministic representative sampling (Algorithm R, div-free fast range)
         if (histogram_reservoir.size() < HISTOGRAM_RESERVOIR_CAP) {
             histogram_reservoir.push_back(dval);
         } else {
             prng_state = prng_state * 6364136223846793005ULL + 1442695040888963407ULL;
             uint32_t r = static_cast<uint32_t>(prng_state >> 32);
-            if (r % static_cast<uint32_t>(valid_count) < HISTOGRAM_RESERVOIR_CAP) {
-                histogram_reservoir[r % HISTOGRAM_RESERVOIR_CAP] = dval;
+            bool take = false;
+            if (valid_count <= 0xFFFFFFFFLL) {
+                take = ((static_cast<uint64_t>(r) * static_cast<uint64_t>(static_cast<uint32_t>(valid_count))) >> 32)
+                       < HISTOGRAM_RESERVOIR_CAP;
+            } else {
+                take = (static_cast<uint64_t>(r) % static_cast<uint64_t>(valid_count)) < HISTOGRAM_RESERVOIR_CAP;
+            }
+            if (take) {
+                size_t slot = static_cast<size_t>((static_cast<uint64_t>(r) * HISTOGRAM_RESERVOIR_CAP) >> 32);
+                histogram_reservoir[slot] = dval;
             }
         }
     }
@@ -205,9 +188,13 @@ public:
     //    M2    += delta * delta2
     // ─────────────────────────────────────────────────────────────
     void update(double value) {
+        (void)update_track(value);
+    }
+
+    bool update_track(double value) {
         if (std::isnan(value) || std::isinf(value)) {
             update_null();
-            return;
+            return false;
         }
 
         ++count;
@@ -245,28 +232,34 @@ public:
         }
 
         // Zero tracking (all 0 values, integer or float)
-        if (value == 0.0)    ++zero_count;
+        if (value == 0.0) ++zero_count;
 
         update_numeric_moments_and_reservoir(value);
 
         // Exact unique tracking: cap at EXACT_NUMERIC_CAP
         if (!exact_numeric_overflowed) {
-            exact_numeric_values.insert(value);
+            bool inserted = exact_numeric_values.insert(value);
             if (exact_numeric_values.size() > EXACT_NUMERIC_CAP) {
                 exact_numeric_overflowed = true;
                 exact_numeric_values.clear();
             }
+            return inserted;
         }
+        return true;
     }
 
     void update_int64(int64_t value) {
+        (void)update_int64_track(value);
+    }
+
+    bool update_int64_track(int64_t value) {
         ++count;
         ++valid_count;
 
         if (is_pure_int64) {
             if (value < exact_int_min) exact_int_min = value;
             if (value > exact_int_max) exact_int_max = value;
-            
+
             // Track sum overflow without invalidating integer purity or unique set
             if (!exact_int_sum_overflowed) {
                 int64_t new_sum;
@@ -278,24 +271,29 @@ public:
             }
         }
 
+        bool need_hll = true;
         if (!exact_integer_overflowed) {
-            exact_int_values.insert(value);
+            need_hll = exact_int_values.insert(value);
             if (exact_int_values.size() + exact_uint_values.size() > EXACT_NUMERIC_CAP) {
                 exact_integer_overflowed = true;
                 exact_int_values.clear();
                 exact_uint_values.clear();
             }
         }
-        
+
         // Always run double state in parallel
         if (value == 0) ++zero_count;
         update_numeric_moments_and_reservoir(static_cast<double>(value));
+        return need_hll;
     }
 
     void update_uint64(uint64_t value) {
+        (void)update_uint64_track(value);
+    }
+
+    bool update_uint64_track(uint64_t value) {
         if (value <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-            update_int64(static_cast<int64_t>(value));
-            return;
+            return update_int64_track(static_cast<int64_t>(value));
         }
 
         ++count;
@@ -303,8 +301,9 @@ public:
 
         is_pure_int64 = false;
         exact_int_sum_overflowed = true; // uint64 > int64_max overflows signed 64-bit sum
+        bool need_hll = true;
         if (!exact_integer_overflowed) {
-            exact_uint_values.insert(value);
+            need_hll = exact_uint_values.insert(value);
             if (exact_int_values.size() + exact_uint_values.size() > EXACT_NUMERIC_CAP) {
                 exact_integer_overflowed = true;
                 exact_int_values.clear();
@@ -313,6 +312,7 @@ public:
         }
 
         update_numeric_moments_and_reservoir(static_cast<double>(value));
+        return need_hll;
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -363,6 +363,10 @@ public:
     //  Avoids heap allocation vs update_string(std::string).
     // ─────────────────────────────────────────────────────────────
     void update_string_sv(std::string_view sv) {
+        (void)update_string_sv_hashed(sv, hash_string_fnv_mix64(sv));
+    }
+
+    bool update_string_sv_hashed(std::string_view sv, uint64_t h) {
         ++count;
         ++valid_count;
         int64_t len = static_cast<int64_t>(sv.size());
@@ -373,31 +377,14 @@ public:
 
         // Distinct value tracking: cap at DISTINCT_VALUES_CAP
         if (!distinct_overflowed) {
-            if (distinct_values.empty() && small_distinct_values.size() < SMALL_CARD_CAP) {
-                bool found = false;
-                for (const auto& s : small_distinct_values) {
-                    if (s == sv) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                    small_distinct_values.emplace_back(sv);
-                }
-            } else {
-                if (!small_distinct_values.empty()) {
-                    for (auto& s : small_distinct_values) {
-                        distinct_values.insert(std::move(s));
-                    }
-                    small_distinct_values.clear();
-                }
-                distinct_values.emplace(sv);
-                if (distinct_values.size() > DISTINCT_VALUES_CAP) {
-                    distinct_overflowed = true;
-                    distinct_values.clear();  // free memory immediately
-                }
+            bool inserted = distinct_values.insert_with_hash(sv, h);
+            if (distinct_values.size() > DISTINCT_VALUES_CAP) {
+                distinct_overflowed = true;
+                distinct_values.clear();  // free memory immediately
             }
+            return inserted;
         }
+        return true;
     }
 
     // ─────────────────────────────────────────────────────────────

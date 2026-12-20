@@ -1253,18 +1253,14 @@ ColumnProfile ProfileBuilder::make_column_profile(
     // did not overflow.  Sorted alphabetically for stable output.
     if ((acc.type == ColumnType::STRING || acc.type == ColumnType::DATETIME)
         && !acc.distinct_overflowed) {
-        cp.top_values.assign(acc.distinct_values.begin(), acc.distinct_values.end());
-        std::sort(cp.top_values.begin(), cp.top_values.end());
-        cp.unique_exact       = static_cast<int64_t>(cp.top_values.size());
+        cp.unique_exact       = static_cast<int64_t>(acc.distinct_values.size());
         cp.exact_unique_valid = true;
         // Override HLL estimate with exact count
         cp.unique_approx = cp.unique_exact;
         cp.unique_pct = (acc.valid_count > 0)
             ? 100.0 * static_cast<double>(cp.unique_exact) / acc.valid_count
             : 0.0;
-        if (cp.top_values.size() > 100) {
-            cp.top_values.resize(100);
-        }
+        cp.top_values = extract_top_strings(acc.distinct_values, 100);
     }
 
     // ── Exact numeric unique count ──────────────────────
@@ -1278,17 +1274,7 @@ ColumnProfile ProfileBuilder::make_column_profile(
             cp.unique_pct = (acc.valid_count > 0)
                 ? 100.0 * static_cast<double>(cp.unique_exact) / acc.valid_count
                 : 0.0;
-
-            for (int64_t v : acc.exact_int_values) {
-                cp.top_values.push_back(std::to_string(v));
-            }
-            for (uint64_t v : acc.exact_uint_values) {
-                cp.top_values.push_back(std::to_string(v));
-            }
-            std::sort(cp.top_values.begin(), cp.top_values.end());
-            if (cp.top_values.size() > 100) {
-                cp.top_values.resize(100);
-            }
+            cp.top_values = extract_top_integers(acc.exact_int_values, acc.exact_uint_values, 100);
         }
     } else if (acc.type == ColumnType::FLOAT) {
         if (!acc.exact_numeric_overflowed) {
@@ -1298,13 +1284,7 @@ ColumnProfile ProfileBuilder::make_column_profile(
             cp.unique_pct = (acc.valid_count > 0)
                 ? 100.0 * static_cast<double>(cp.unique_exact) / acc.valid_count
                 : 0.0;
-            for (double v : acc.exact_numeric_values) {
-                cp.top_values.push_back(std::to_string(v));
-            }
-            std::sort(cp.top_values.begin(), cp.top_values.end());
-            if (cp.top_values.size() > 100) {
-                cp.top_values.resize(100);
-            }
+            cp.top_values = extract_top_doubles(acc.exact_numeric_values, 100);
         }
     }
 
