@@ -111,16 +111,33 @@ class ColumnProfile:
     def type(self) -> str:
         return self.type_str
 
-    @property
-    def val_min(self) -> Any:
-        if (
-            self.type_str not in ("int", "float", "bool", "INTEGER", "FLOAT", "BOOLEAN")
-            or self.valid_count == 0
-        ):
+    def _resolve_extreme(self, metric_key: str, exact_val: Any) -> Any:
+        if self.type_str not in ("int", "float", "bool", "INTEGER", "FLOAT", "BOOLEAN"):
             return None
-        if self.is_pure_int64 and self.exact_int_min is not None:
-            return self.exact_int_min
-        m = self.metrics.get("min")
+        m = self.metrics.get(metric_key)
+        valid_m = self.metrics.get("valid_count")
+        footer_exact_over_sample = (
+            m is not None
+            and m.value is not None
+            and m.status == MetricStatus.EXACT
+            and m.method == "parquet_footer"
+            and (
+                self.valid_count == 0
+                or (
+                    m.coverage is not None
+                    and m.coverage.rows_examined > self.valid_count
+                )
+                or (valid_m is not None and valid_m.status == MetricStatus.SAMPLED)
+            )
+        )
+        if self.valid_count == 0 and not footer_exact_over_sample:
+            return None
+        if (
+            self.is_pure_int64
+            and exact_val is not None
+            and not footer_exact_over_sample
+        ):
+            return exact_val
         if m and m.value is not None:
             if (
                 self.type_str in ("int", "INTEGER")
@@ -130,6 +147,10 @@ class ColumnProfile:
                 return int(m.value)
             return m.value
         return None
+
+    @property
+    def val_min(self) -> Any:
+        return self._resolve_extreme("min", self.exact_int_min)
 
     @property
     def min(self) -> Any:
@@ -137,23 +158,7 @@ class ColumnProfile:
 
     @property
     def val_max(self) -> Any:
-        if (
-            self.type_str not in ("int", "float", "bool", "INTEGER", "FLOAT", "BOOLEAN")
-            or self.valid_count == 0
-        ):
-            return None
-        if self.is_pure_int64 and self.exact_int_max is not None:
-            return self.exact_int_max
-        m = self.metrics.get("max")
-        if m and m.value is not None:
-            if (
-                self.type_str in ("int", "INTEGER")
-                and isinstance(m.value, (int, float))
-                and float(m.value).is_integer()
-            ):
-                return int(m.value)
-            return m.value
-        return None
+        return self._resolve_extreme("max", self.exact_int_max)
 
     @property
     def max(self) -> Any:
