@@ -51,10 +51,10 @@ pip install zedda
 ```
 
 Pre-built wheels for Windows, macOS (Intel + Apple Silicon), and Linux.
-No compiler required. Python 3.9+.
+No compiler required. Python 3.10+.
 
 ```bash
-pip install zedda[ai]     # adds OpenAI integration for zd.ask()
+pip install zedda[ai]     # adds optional HTTP client (requests) for zd.ask() LLM routing
 ```
 
 ---
@@ -170,7 +170,7 @@ DatasetProfile 'titanic.csv'
 ──────────────────────────────────────────
   p.num_rows         →  891
   p.overall_null_pct →  28.3
-  p.correlations     →  1 pairs  (|r| ≥ 0.7)
+  p.correlations     →  1 pairs  (|r| ≥ 0.5)
                       SibSp ↔ Parch  r=+0.83  STRONG
 ──────────────────────────────────────────
   p.columns[5]  →  Age  float  null=19.9%  mean=29.70

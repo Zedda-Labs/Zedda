@@ -90,3 +90,61 @@ AI_ENDPOINT = _os.environ.get(
     "ZEDDA_AI_ENDPOINT",
     "https://api.groq.com/openai/v1/chat/completions",
 )
+
+# ─────────────────────────────────────────────────────────────────
+#  Canonical quality thresholds and schema type helpers
+# ─────────────────────────────────────────────────────────────────
+NULL_IMPUTE_PCT = 5.0
+NULL_HIGH_PCT = 50.0
+DISPLAY_HIGH_NULL_PCT = 20.0
+ID_UNIQUE_PCT = 95.0
+STR_ID_UNIQUE_PCT = 80.0
+HIGH_CARDINALITY_UNIQUE_APPROX = 50
+
+NUMERIC_BASE_TYPES = frozenset({"int", "float"})
+NUMERIC_WITH_BOOL_TYPES = frozenset({"int", "float", "bool"})
+STRING_LIKE_TYPES = frozenset({"string", "str", "datetime", "date", "unknown"})
+TEXT_CAT_TYPES = frozenset({"str", "string", "unknown"})
+
+
+def normalize_col_type(type_str: str | None) -> str:
+    """Normalize C++/Arrow/Python column type labels to canonical lowercase form."""
+    if not type_str:
+        return "unknown"
+    t = str(type_str).strip().lower()
+    if t in ("integer", "int64", "int32", "int16", "int8", "uint64", "uint32", "int"):
+        return "int"
+    if t in ("float64", "float32", "float16", "double", "float"):
+        return "float"
+    if t in ("boolean", "bool"):
+        return "bool"
+    if t in ("string", "str"):
+        return "str"
+    if t in ("datetime", "date"):
+        return t
+    return t
+
+
+def is_numeric_type(type_str: str | None, *, include_bool: bool = False) -> bool:
+    norm = normalize_col_type(type_str)
+    return norm in (NUMERIC_WITH_BOOL_TYPES if include_bool else NUMERIC_BASE_TYPES)
+
+
+def is_int_type(type_str: str | None) -> bool:
+    return normalize_col_type(type_str) == "int"
+
+
+def is_float_type(type_str: str | None) -> bool:
+    return normalize_col_type(type_str) == "float"
+
+
+def is_bool_type(type_str: str | None) -> bool:
+    return normalize_col_type(type_str) == "bool"
+
+
+def is_string_like_type(type_str: str | None) -> bool:
+    return normalize_col_type(type_str) in STRING_LIKE_TYPES
+
+
+def is_text_or_unknown_type(type_str: str | None) -> bool:
+    return normalize_col_type(type_str) in TEXT_CAT_TYPES

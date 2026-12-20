@@ -51,7 +51,7 @@ def extract_parquet_column_footer_stats(
             if col_meta is None:
                 return False, 0, None, None
             stats = col_meta.statistics
-            if stats is None:
+            if stats is None or not getattr(stats, "has_null_count", False):
                 return False, 0, None, None
             exact_nulls += stats.null_count
             if stats.has_min_max:

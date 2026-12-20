@@ -11,7 +11,13 @@ import math
 from pathlib import Path
 from typing import Any
 
-from ._constants import sampled_info_get as _sampled_info_get
+from ._constants import (
+    DISPLAY_HIGH_NULL_PCT,
+    NULL_IMPUTE_PCT,
+    is_int_type,
+    is_numeric_type,
+    sampled_info_get as _sampled_info_get,
+)
 from ._format import (
     format_num as _format_num,
     format_ci as _format_ci,
@@ -19,6 +25,7 @@ from ._format import (
     quality_label as _quality_label,
     render_quality_bar as _render_quality_bar,
     render_shape_descriptor as _render_shape_descriptor,
+    rich_escape,
     safe_symbol as _safe_symbol,
 )
 from ._warnings import (
@@ -78,7 +85,6 @@ class SilentString(str):
 try:
     from rich import box
     from rich.console import Console
-    from rich.markup import escape as rich_escape
     from rich.panel import Panel
     from rich.table import Table
     from rich.text import Text
@@ -169,7 +175,8 @@ def _correlation_alerts(p, console) -> None:
     arrow_bidir = _safe_symbol("↔", "<->")
     warn_icon = _safe_symbol("⚠", "[!]")
 
-    for cr in p.correlations:
+    sorted_corrs = sorted(p.correlations, key=lambda item: abs(item.r), reverse=True)
+    for cr in sorted_corrs:
         if abs(cr.r) >= 0.5:
             abs_r = abs(cr.r)
             if abs_r >= 0.9:
@@ -220,6 +227,22 @@ def _print_report(p: Any) -> None:
         scanned_rows, total_rows = _sampled_info_get(
             p.file_path, (p.num_rows, p.num_rows)
         )
+        if scanned_rows == total_rows and p.columns:
+            vc_m = p.columns[0].metrics.get("valid_count")
+            cov_m = (
+                p.overall_metrics.get("null_pct")
+                if hasattr(p, "overall_metrics")
+                else None
+            )
+            if cov_m and cov_m.coverage and cov_m.coverage.rows_examined < p.num_rows:
+                scanned_rows = cov_m.coverage.rows_examined
+                total_rows = cov_m.coverage.rows_total or p.num_rows
+            elif vc_m and vc_m.coverage and vc_m.coverage.rows_examined < p.num_rows:
+                scanned_rows = vc_m.coverage.rows_examined
+                total_rows = vc_m.coverage.rows_total or p.num_rows
+            elif p.columns[0].valid_count + p.columns[0].null_count < p.num_rows:
+                scanned_rows = p.columns[0].valid_count + p.columns[0].null_count
+                total_rows = p.num_rows
         if total_rows <= 0:
             sampled_lines = "  [dim](sample size: unknown)[/dim]"
         else:
@@ -259,8 +282,12 @@ def _print_report(p: Any) -> None:
 
     _quality_score_display(p, _console)
 
-    numeric_cols = [c for c in p.columns if c.type_str in ("int", "float", "bool")]
-    cat_cols = [c for c in p.columns if c.type_str not in ("int", "float", "bool")]
+    numeric_cols = [
+        c for c in p.columns if is_numeric_type(c.type_str, include_bool=True)
+    ]
+    cat_cols = [
+        c for c in p.columns if not is_numeric_type(c.type_str, include_bool=True)
+    ]
 
     truncated_names = []
 
@@ -288,16 +315,16 @@ def _print_report(p: Any) -> None:
 
         for col in numeric_cols:
             null_cell = Text(f"{col.null_pct:.1f}%")
-            if col.null_pct > 20:
+            if col.null_pct > DISPLAY_HIGH_NULL_PCT:
                 null_cell.stylize("bold red")
-            elif col.null_pct > 5:
+            elif col.null_pct > NULL_IMPUTE_PCT:
                 null_cell.stylize("yellow")
             else:
                 null_cell.stylize("green")
 
-            is_int = col.type_str == "int"
+            is_int = is_int_type(col.type_str)
             mean_str = _format_num(col.mean, False) if col.mean is not None else "-"
-            if p.is_sampled and col.non_null_count > 1:
+            if p.is_sampled and col.non_null_count > 1 and col.stddev is not None:
                 stderr = 1.96 * col.stddev / math.sqrt(col.non_null_count)
                 ci_str = f"+/-{_format_ci(stderr)}"
             else:
@@ -326,10 +353,14 @@ def _print_report(p: Any) -> None:
             else:
                 col_display = col.name
 
-            has_exact = hasattr(col, "unique_exact") and not getattr(
-                col, "exact_numeric_overflowed", True
+            uniq_exact = getattr(col, "unique_exact", -1)
+            has_exact = (
+                bool(getattr(col, "exact_unique_valid", False))
+                and uniq_exact is not None
+                and uniq_exact != -1
             )
-            uniq_str = str(col.unique_exact if has_exact else col.unique_approx)
+            uniq_val = uniq_exact if has_exact else getattr(col, "unique_approx", None)
+            uniq_str = str(uniq_val) if uniq_val is not None else "-"
 
             row_data = [
                 rich_escape(col_display),

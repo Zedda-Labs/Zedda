@@ -492,6 +492,46 @@ void test_unicode_path_and_headerless_quoted_row() {
     std::cout << "PASS ✓\n";
 }
 
+void test_utf16_direct_and_bom_headerless() {
+    std::cout << "\n=== BUG-04 / RISK-02: UTF-16 direct & headerless UTF-8 BOM ===\n";
+    const std::string u16_path = "test_utf16_direct.csv";
+    {
+        std::ofstream f(u16_path, std::ios::binary);
+        const char bom[2] = {'\xFF', '\xFE'};
+        f.write(bom, 2);
+        const std::string ascii = "name,age\nAlice,30\nBob,25\n";
+        for (unsigned char c : ascii) {
+            const char le[2] = {static_cast<char>(c), '\0'};
+            f.write(le, 2);
+        }
+    }
+    zedda::ProfileBuilder u16_builder(u16_path);
+    auto u16_prof = u16_builder.build(false, 0);
+    std::remove(u16_path.c_str());
+    require_pb(u16_prof.num_rows == 2, "Expected 2 rows from UTF-16LE CSV");
+    require_pb(u16_prof.num_cols == 2, "Expected 2 cols from UTF-16LE CSV");
+    require_pb(u16_prof.columns[0].name == "name", "Expected clean UTF-16 header 'name'");
+    require_pb(u16_prof.columns[1].type_str == "int", "Expected UTF-16 numeric col 'age' typed as int");
+    require_pb(std::fabs(u16_prof.columns[1].mean - 27.5) < 1e-6, "Expected UTF-16 age mean == 27.5");
+
+    const std::string bom_nh_path = "test_bom_headerless.csv";
+    {
+        std::ofstream f(bom_nh_path, std::ios::binary);
+        const char payload[] = "\xEF\xBB\xBF" "10,Alice\n20,Bob\n30,Charlie\n";
+        f.write(payload, sizeof(payload) - 1);
+    }
+    zedda::StreamReaderConfig nh_cfg;
+    nh_cfg.has_header = false;
+    zedda::ProfileBuilder nh_builder(bom_nh_path, nh_cfg);
+    auto nh_prof = nh_builder.build(false, 0);
+    std::remove(bom_nh_path.c_str());
+    require_pb(nh_prof.num_rows == 3, "Expected 3 rows from headerless BOM CSV");
+    require_pb(nh_prof.columns[0].type_str == "int", "Expected col_0 typed as int even with leading UTF-8 BOM");
+    require_pb(nh_prof.columns[0].exact_int_min == 10 && nh_prof.columns[0].exact_int_max == 30,
+               "Expected exact int bounds 10..30 on headerless BOM CSV");
+    std::cout << "PASS ✓\n";
+}
+
 int main() {
     std::cout << "zedda — ProfileBuilder tests\n";
     std::cout << "==============================\n";
@@ -511,6 +551,7 @@ int main() {
     test_small_sample_size_respects_bound();
     test_unquoted_mid_field_quote();
     test_unicode_path_and_headerless_quoted_row();
+    test_utf16_direct_and_bom_headerless();
     std::cout << "\nDone! Full pipeline ready! 🚀\n";
     return rc;
 }

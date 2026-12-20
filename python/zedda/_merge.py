@@ -177,9 +177,10 @@ def merge(
             "pandas is required for merge(). Run: pip install pandas"
         ) from e
 
+    from ._format import rich_escape
+
     try:
         from rich.console import Console
-        from rich.markup import escape as rich_escape
 
         _console_default = Console()
         _rich_default = True
@@ -207,7 +208,7 @@ def merge(
         )
     _console = console_obj
 
-    from .__init__ import __version__
+    from . import __version__
 
     n_files = len(paths)
 
@@ -224,40 +225,60 @@ def merge(
     # ── Profile each file ───────────────────────────────────────
     profiles = []
     dataframes = []
-    file_names = []
+    file_names: list[str] = []
 
-    for file_path in paths:
+    def _raw_label(fp: Any, idx: int) -> str:
+        return Path(fp).name if isinstance(fp, (str, Path)) else f"df_{idx}"
+
+    # Precompute collision-aware display names for path inputs sharing a basename
+    base_counts: dict[str, int] = {}
+    for idx, fp in enumerate(paths):
+        lbl = _raw_label(fp, idx)
+        base_counts[lbl] = base_counts.get(lbl, 0) + 1
+
+    def _display_label(fp: Any, idx: int) -> str:
+        lbl = _raw_label(fp, idx)
+        if isinstance(fp, (str, Path)) and base_counts.get(lbl, 0) > 1:
+            p_obj = Path(fp)
+            parent = p_obj.parent.name
+            candidate = f"{parent}/{p_obj.name}" if parent else str(p_obj)
+            # Fall back to full path if parent/name also collides
+            same_cand = sum(
+                1
+                for other in paths
+                if isinstance(other, (str, Path))
+                and (
+                    f"{Path(other).parent.name}/{Path(other).name}"
+                    if Path(other).parent.name
+                    else str(other)
+                )
+                == candidate
+            )
+            return str(p_obj) if same_cand > 1 else candidate
+        return lbl
+
+    for src_idx, file_path in enumerate(paths):
+        name = _display_label(file_path, len(file_names))
         try:
             try:
                 p = scan(file_path, sample_size=sample_size)
             except Exception as e:
-                name = (
-                    Path(file_path).name
-                    if isinstance(file_path, (str, Path))
-                    else f"df_{len(file_names)}"
-                )
                 if strict:
                     raise ZeddaError(f"Failed to scan input '{name}': {e}") from e
                 _console.print(
-                    f"  [red]{crit_sym}[/red] {name}  [dim]skipped: {e}[/dim]"
+                    f"  [red]{crit_sym}[/red] {rich_escape(name)}  [dim]skipped: {rich_escape(e)}[/dim]"
                 )
                 continue
 
-            profiles.append(p)
             from ._resolve import load_dataframe
 
-            name = (
-                Path(file_path).name
-                if isinstance(file_path, (str, Path))
-                else f"df_{len(file_names)}"
-            )
-            file_names.append(name)
-
             df = load_dataframe(file_path)
+            profiles.append(p)
+            file_names.append(name)
             dataframes.append(df)
 
             _console.print(
-                f"  [green]{check_sym}[/green] {name}  "
+                f"  [green]{check_sym}[/green] {rich_escape(name)}  "
                 f"[dim]{p.num_rows:,} rows · {p.num_cols} cols · "
                 f"{p.overall_null_pct:.1f}% nulls[/dim]"
             )
@@ -294,13 +315,13 @@ def merge(
             schema_ok = False
             if missing:
                 _console.print(
-                    f"  [red]{crit_sym}[/red]  {file_names[i]}: missing columns "
-                    f"[red]{', '.join(missing)}[/red]"
+                    f"  [red]{crit_sym}[/red]  {rich_escape(file_names[i])}: missing columns "
+                    f"[red]{rich_escape(', '.join(sorted(map(str, missing))))}[/red]"
                 )
             if extra:
                 _console.print(
-                    f"  [yellow]{warn_sym}[/yellow]  {file_names[i]}: extra columns "
-                    f"[yellow]{', '.join(extra)}[/yellow]"
+                    f"  [yellow]{warn_sym}[/yellow]  {rich_escape(file_names[i])}: extra columns "
+                    f"[yellow]{rich_escape(', '.join(sorted(map(str, extra))))}[/yellow]"
                 )
         # FIX BUG-25: In strict mode, also compare dtypes between DataFrames.
         elif policy == "strict" or strict:
@@ -312,8 +333,8 @@ def merge(
             if dtype_mismatches:
                 schema_ok = False
                 _console.print(
-                    f"  [yellow]{warn_sym}[/yellow]  {file_names[i]}: dtype mismatches in "
-                    f"[yellow]{', '.join(sorted(dtype_mismatches))}[/yellow]"
+                    f"  [yellow]{warn_sym}[/yellow]  {rich_escape(file_names[i])}: dtype mismatches in "
+                    f"[yellow]{rich_escape(', '.join(sorted(map(str, dtype_mismatches))))}[/yellow]"
                 )
 
     if not schema_ok and (policy == "strict" or strict):
@@ -339,8 +360,9 @@ def merge(
         for i, df in enumerate(dataframes):
             try:
                 sub = df[common_cols].drop_duplicates()
-                # Use a string category or directly assign to avoid SettingWithCopyWarning
-                sub = sub.assign(_zedda_file_name=file_names[i])
+                # Track exact dataset index rather than display name so
+                # equal labels never collide during overlap attribution.
+                sub = sub.assign(_zedda_file_idx=i)
                 unified_dfs.append(sub)
             except Exception as e:
                 _console.print(
@@ -357,35 +379,52 @@ def merge(
             if not dupes.empty:
                 from collections import defaultdict
 
-                overlap_counts = defaultdict(int)
+                overlap_counts: dict[tuple[int, int], int] = defaultdict(int)
 
-                # Group by the common columns and get the list of files for each duplicate
+                # Group by the common columns and get the list of dataset indices
                 grouped = dupes.groupby(common_cols, dropna=False)[
-                    "_zedda_file_name"
+                    "_zedda_file_idx"
                 ].apply(list)
 
-                for file_list in grouped:
-                    # Sort to preserve the original i < j order
-                    sorted_files = sorted(file_list, key=lambda x: file_names.index(x))
-                    for i in range(len(sorted_files)):
-                        for j in range(i + 1, len(sorted_files)):
-                            overlap_counts[(sorted_files[i], sorted_files[j])] += 1
+                for idx_list in grouped:
+                    sorted_idxs = sorted(set(idx_list))
+                    for a in range(len(sorted_idxs)):
+                        for b in range(a + 1, len(sorted_idxs)):
+                            overlap_counts[(sorted_idxs[a], sorted_idxs[b])] += 1
+
+                unique_dup_extra = sum(
+                    max(0, len(set(idx_list)) - 1) for idx_list in grouped
+                )
 
                 # Print in the original i < j order
                 for i in range(len(file_names)):
                     for j in range(i + 1, len(file_names)):
-                        f1, f2 = file_names[i], file_names[j]
-                        count = overlap_counts.get((f1, f2), 0)
+                        count = overlap_counts.get((i, j), 0)
                         if count > 0:
+                            f1, f2 = (
+                                rich_escape(file_names[i]),
+                                rich_escape(file_names[j]),
+                            )
                             _console.print(
                                 f"  [yellow]{warn_sym}[/yellow]  {count} duplicate rows found "
                                 f"between {f1} and {f2}"
                             )
-                            _console.print(
-                                f"     [dim]Keeping first occurrence, removing from "
-                                f"{f2}.[/dim]"
-                            )
-                            total_dupes_removed += count
+                            if dedup and all(
+                                set(df.columns) == ref_cols for df in dataframes[1:]
+                            ):
+                                _console.print(
+                                    f"     [dim]Keeping first occurrence, removing from "
+                                    f"{f2}.[/dim]"
+                                )
+                            elif dedup:
+                                _console.print(
+                                    "     [dim]Note: full-row dedup applies across all union columns.[/dim]"
+                                )
+                            else:
+                                _console.print(
+                                    "     [dim]Keeping all occurrences (dedup=False).[/dim]"
+                                )
+                total_dupes_removed += unique_dup_extra
 
     if total_dupes_removed == 0:
         _console.print(f"  [green]{check_sym}[/green]  No duplicate rows found")
@@ -399,9 +438,9 @@ def merge(
         for col in ref_profile.columns:
             if col.type_str not in ("int", "float"):
                 continue
-            if (
-                col.type_str == "int" and col.unique_pct > 95
-            ) or col.unique_approx <= 2:
+            if (col.type_str == "int" and (col.unique_pct or 0.0) > 95) or (
+                col.unique_approx is not None and col.unique_approx <= 2
+            ):
                 continue
             for i, other_p in enumerate(profiles[1:], 1):
                 other_col = next(
@@ -409,21 +448,35 @@ def merge(
                 )
                 if other_col is None or other_col.type_str not in ("int", "float"):
                     continue
-                # FIX BUG-26: Use abs(col.mean) to handle negative means.
-                if (
-                    col.mean is not None
-                    and abs(col.mean) > 1e-10
-                    and other_col.mean is not None
-                ):
-                    shift_pct = (other_col.mean - col.mean) / abs(col.mean) * 100
-                    if abs(shift_pct) > 15:
-                        has_shift = True
-                        _console.print(
-                            f"  [yellow]{warn_sym}[/yellow]  '{rich_escape(col.name)}' — "
-                            f"{file_names[i]} is {shift_pct:+.0f}% "
-                            f"{'above' if shift_pct > 0 else 'below'} "
-                            f"{file_names[0]} mean, worth investigating"
+                if col.mean is not None and other_col.mean is not None:
+                    if abs(col.mean) > 1e-10:
+                        shift_pct = (other_col.mean - col.mean) / abs(col.mean) * 100
+                        if abs(shift_pct) > 15:
+                            has_shift = True
+                            _console.print(
+                                f"  [yellow]{warn_sym}[/yellow]  '{rich_escape(col.name)}' — "
+                                f"{rich_escape(file_names[i])} is {shift_pct:+.0f}% "
+                                f"{'above' if shift_pct > 0 else 'below'} "
+                                f"{rich_escape(file_names[0])} mean, worth investigating"
+                            )
+                    elif abs(other_col.mean - col.mean) > 1e-10:
+                        std_scale = float(
+                            getattr(col, "std", None)
+                            or getattr(col, "stddev", None)
+                            or 0.0
                         )
+                        z_shift = (
+                            abs(other_col.mean - col.mean) / std_scale
+                            if std_scale > 1e-10
+                            else float("inf")
+                        )
+                        if z_shift > 0.25:
+                            has_shift = True
+                            _console.print(
+                                f"  [yellow]{warn_sym}[/yellow]  '{rich_escape(col.name)}' — "
+                                f"{rich_escape(file_names[i])} shifted from {col.mean:.4g} to "
+                                f"{other_col.mean:.4g}, worth investigating"
+                            )
 
     if not has_shift:
         _console.print(
@@ -435,17 +488,18 @@ def merge(
     _console.print("[bold]Merging[/bold]")
     t0 = time.perf_counter()
 
+    if policy == "intersection" and not common_cols:
+        raise ZeddaError(
+            "No common columns found across inputs for policy='intersection'."
+        )
+
     # Apply schema policy
     has_file_inputs = any(isinstance(p, (str, Path)) for p in paths)
     should_track_provenance = track_source or has_file_inputs
 
     prepared_dfs = []
     for i, df in enumerate(dataframes):
-        cur = (
-            df[common_cols].copy()
-            if (policy == "intersection" and common_cols)
-            else df.copy()
-        )
+        cur = df[common_cols].copy() if policy == "intersection" else df.copy()
         if track_source:
             cur["_source"] = file_names[i]
         if should_track_provenance:
@@ -476,28 +530,9 @@ def merge(
 
     # ── Save output ─────────────────────────────────────────────
     if output:
-        out_ext = Path(output).suffix.lower()
-        # FIX BUG-24: Use correct writer for .arrow and .feather formats.
-        if out_ext == ".arrow":
-            import pyarrow as pa
-            import pyarrow.ipc as ipc
+        from ._resolve import save_dataframe
 
-            table = pa.Table.from_pandas(combined, preserve_index=False)
-            with (
-                pa.OSFile(str(output), "wb") as sink,
-                ipc.new_file(sink, table.schema) as writer,
-            ):
-                writer.write_table(table)
-        elif out_ext == ".feather":
-            import pyarrow as pa
-            import pyarrow.feather as feather
-
-            table = pa.Table.from_pandas(combined, preserve_index=False)
-            feather.write_feather(table, str(output))
-        elif out_ext == ".parquet":
-            combined.to_parquet(output, index=False)
-        else:
-            combined.to_csv(output, index=False)
+        save_dataframe(combined, output)
 
         _console.print("[bold]Output[/bold]")
         _console.print(

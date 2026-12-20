@@ -22,42 +22,11 @@ if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
         # Best-effort attempt to set UTF-8 encoding on Windows standard output; ignore if unsupported.
         pass
 
-# Custom help intercept for `zedda --help`
-if len(sys.argv) == 2 and sys.argv[1] == "--help":
-    # Fallback version if zedda hasn't been built or imported yet
-    try:
-        import zedda
-
-        v = zedda.__version__
-    except ImportError:
-        v = "0.4.9.1"
-
-    print(f"""ZEDDA v{v}
-Zero Effort Data Analysis
-
-Usage: zedda COMMAND [ARGS]...
-
-
-Commands:
-  profile    Generate EDA report.
-  scan       Fast dataset scan.
-  compare    Compare datasets.
-  fix        Generate fix suggestions.
-  ask        AI dataset Q&A.
-  ml-ready   Check ML readiness.
-  warnings   Show data quality issues.
-  clean      Clean dataset safely.
-  merge      Merge datasets.
-  report     Export HTML report.
-  validate   Validate data contract rules (CI/CD).
-
-Type:
-  zedda <command> --help""")
-    sys.exit(0)
-
 import typer
 from rich.console import Console
 from rich.panel import Panel
+
+from ._format import rich_escape
 
 # SEC-P07: removed sys.path.insert to prevent shadowing stdlib modules in production
 
@@ -132,7 +101,7 @@ def run(
     """
     # Validate file exists
     if not Path(path).exists():
-        console.print(f"[red]Error:[/red] File not found: {path}")
+        console.print(f"[red]Error:[/red] File not found: {rich_escape(path)}")
         raise typer.Exit(1)
 
     # Import here so CLI starts fast even if core is loading
@@ -157,7 +126,8 @@ def run(
             missing_cols = [c for c in requested_cols if c not in existing_names]
             if missing_cols:
                 console.print(
-                    f"[yellow]Warning:[/yellow] Column(s) not found: {', '.join(missing_cols)}"
+                    f"[yellow]Warning:[/yellow] Column(s) not found: "
+                    f"{rich_escape(', '.join(missing_cols))}"
                 )
             filtered_cols = [c for c in full_result.columns if c.name in requested_set]
             if not filtered_cols:
@@ -197,7 +167,7 @@ def run(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {rich_escape(e)}")
         raise typer.Exit(1) from e
 
     # AI insights
@@ -206,10 +176,11 @@ def run(
 
     # Save HTML report
     if out:
-        _save_html(result, out)
+        if not _save_html(result, out):
+            raise typer.Exit(1)
         file_uri = Path(out).resolve().as_uri()
         console.print(
-            f"\n[green]Report saved:[/green] [link={file_uri}]{out}[/link] (Ctrl/Cmd + Click to open)"
+            f"\n[green]Report saved:[/green] [link={file_uri}]{rich_escape(out)}[/link] (Ctrl/Cmd + Click to open)"
         )
 
 
@@ -234,12 +205,16 @@ def compare(
     """
     for p in [path_a, path_b]:
         if not Path(p).exists():
-            console.print(f"[red]Error:[/red] File not found: {p}")
+            console.print(f"[red]Error:[/red] File not found: {rich_escape(p)}")
             raise typer.Exit(1)
 
     import zedda as zd
 
-    zd.compare(path_a, path_b)
+    try:
+        zd.compare(path_a, path_b)
+    except Exception as e:
+        console.print(f"[red]Error:[/red] {rich_escape(e)}")
+        raise typer.Exit(1) from e
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -261,7 +236,7 @@ def info(
         zedda info data.csv
     """
     if not Path(path).exists():
-        console.print(f"[red]Error:[/red] File not found: {path}")
+        console.print(f"[red]Error:[/red] File not found: {rich_escape(path)}")
         raise typer.Exit(1)
 
     p = Path(path)
@@ -269,9 +244,9 @@ def info(
 
     console.print(
         Panel(
-            f"[bold]File:[/bold]  {p.name}\n"
+            f"[bold]File:[/bold]  {rich_escape(p.name)}\n"
             f"[bold]Size:[/bold]  {size_mb:.2f} MB\n"
-            f"[bold]Path:[/bold]  {p.resolve()}",
+            f"[bold]Path:[/bold]  {rich_escape(p.resolve())}",
             title="[bold blue]File Info[/bold blue]",
             border_style="blue",
         )
@@ -287,30 +262,50 @@ def info(
                 import pyarrow.parquet as pq
 
                 rows = pq.ParquetFile(path).metadata.num_rows
-            except ImportError:
+            except ImportError as exc:
                 console.print(
-                    "[dim]Row count requires pyarrow for Parquet files (pip install zedda[parquet]).[/dim]"
+                    "[red]Row count requires pyarrow for Parquet files (pip install zedda[parquet]).[/red]"
                 )
+                raise typer.Exit(1) from exc
         elif ext in (".arrow", ".ipc"):
             try:
                 import pyarrow as pa
                 import pyarrow.ipc as ipc
 
                 with pa.OSFile(path, "rb") as f:
-                    rows = ipc.open_file(f).read_all().num_rows
-            except ImportError:
+                    reader = ipc.open_file(f)
+                    rows = (
+                        sum(
+                            reader.get_batch(i).num_rows
+                            for i in range(reader.num_record_batches)
+                        )
+                        if reader.num_record_batches == 0
+                        else None
+                    )
+                if rows is None:
+                    try:
+                        import pyarrow.dataset as ds
+
+                        rows = ds.dataset(path, format="ipc").count_rows()
+                    except Exception:
+                        import pyarrow.feather as feather
+
+                        rows = feather.read_table(path, columns=[]).num_rows
+            except ImportError as exc:
                 console.print(
-                    "[dim]Row count requires pyarrow for Arrow IPC files (pip install zedda[parquet]).[/dim]"
+                    "[red]Row count requires pyarrow for Arrow IPC files (pip install zedda[parquet]).[/red]"
                 )
+                raise typer.Exit(1) from exc
         elif ext == ".feather":
             try:
                 import pyarrow.feather as feather
 
-                rows = feather.read_table(path).num_rows
-            except ImportError:
+                rows = feather.read_table(path, columns=[]).num_rows
+            except ImportError as exc:
                 console.print(
-                    "[dim]Row count requires pyarrow for Feather files (pip install zedda[parquet]).[/dim]"
+                    "[red]Row count requires pyarrow for Feather files (pip install zedda[parquet]).[/red]"
                 )
+                raise typer.Exit(1) from exc
         else:
             from zedda._scan import count_lines
 
@@ -320,8 +315,10 @@ def info(
 
         if rows is not None:
             console.print(f"[bold]Rows:[/bold]  [green]{rows:,}[/green]          ")
+    except typer.Exit:
+        raise
     except Exception as e:
-        console.print(f"[dim]Row count failed: {e}[/dim]")
+        console.print(f"[dim]Row count failed: {rich_escape(e)}[/dim]")
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -361,7 +358,7 @@ def scan(
         else:
             # FIX BUG-29: Provide default terminal output when --json is not set.
             console.print(
-                f"\n[bold blue]zedda scan[/bold blue]  ·  {Path(path).name}\n"
+                f"\n[bold blue]zedda scan[/bold blue]  ·  {rich_escape(Path(path).name)}\n"
             )
             console.print(f"  [bold]Rows:[/bold]    {getattr(res, 'num_rows', '?'):,}")
             console.print(f"  [bold]Columns:[/bold] {getattr(res, 'num_cols', '?'):,}")
@@ -375,11 +372,11 @@ def scan(
                     type_str = getattr(c, "type_str", "?")
                     null_pct = getattr(c, "null_pct", 0.0)
                     console.print(
-                        f"    {c.name:30s}  {type_str:8s}  null={null_pct:.1f}%"
+                        f"    {rich_escape(c.name):30s}  {rich_escape(type_str):8s}  null={null_pct:.1f}%"
                     )
             console.print()
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {rich_escape(e)}")
         raise typer.Exit(1) from e
 
 
@@ -489,6 +486,9 @@ def clean(
     output: str | None = typer.Option(
         None, "-o", "--output", help="Output file path (default: overwrites original)"
     ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview cleaning plan without modifying files"
+    ),
 ):
     """
     [bold green]Auto-clean a dataset[/bold green] with backup and audit trail.
@@ -500,15 +500,18 @@ def clean(
         zedda clean titanic.csv -o titanic_clean.csv
     """
     if not Path(path).exists():
-        console.print(f"[red]Error:[/red] File not found: {path}")
+        console.print(f"[red]Error:[/red] File not found: {rich_escape(path)}")
         raise typer.Exit(1)
 
     import zedda as zd
 
     try:
-        zd.clean(path, output=output, dry_run=False, approved=True)
+        if dry_run:
+            zd.clean(path, output=output, dry_run=True)
+        else:
+            zd.clean(path, output=output, dry_run=False, approved=True)
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {rich_escape(e)}")
         raise typer.Exit(1) from e
 
 
@@ -658,7 +661,7 @@ def validate(
     try:
         report = zd.validate(path, rules=rules_dict)
         print(repr(report))
-        if fail_on_error and report.failed:
+        if fail_on_error and not report.passed:
             raise typer.Exit(1)
     except typer.Exit:
         raise
@@ -672,9 +675,11 @@ def validate(
 # ─────────────────────────────────────────────────────────────────
 def _add_ai_insights(result) -> None:
     """Call LLM API for dataset insights."""
-    api_key = os.environ.get("ZEDDA_AI_KEY", "")
+    api_key = os.environ.get("ZEDDA_AI_KEY") or os.environ.get("GROQ_API_KEY", "")
     if not api_key:
-        console.print("\n[yellow]Tip:[/yellow] Set ZEDDA_AI_KEY for AI insights.")
+        console.print(
+            "\n[yellow]Tip:[/yellow] Set ZEDDA_AI_KEY or GROQ_API_KEY for AI insights."
+        )
         return
 
     try:
@@ -683,7 +688,7 @@ def _add_ai_insights(result) -> None:
         insights = get_insights(result)
         console.print(
             Panel(
-                insights,
+                rich_escape(insights),
                 title="[bold magenta]AI Insights[/bold magenta]",
                 border_style="magenta",
             )
@@ -692,12 +697,12 @@ def _add_ai_insights(result) -> None:
         from zedda._format import redact_secrets
 
         # SEC-P04: Redact API key & token patterns to prevent leaking secrets in terminal output
-        error_msg = redact_secrets(str(e))
+        error_msg = rich_escape(redact_secrets(str(e)))
         console.print(f"[yellow]AI insights unavailable:[/yellow] {error_msg}")
 
 
-def _save_html(result, out_path: str) -> None:
-    """Save HTML report to file atomically."""
+def _save_html(result, out_path: str) -> bool:
+    """Save HTML report to file atomically. Returns True on success."""
     try:
         from zedda._format import atomic_write_text
         from zedda.report import render_html
@@ -706,14 +711,16 @@ def _save_html(result, out_path: str) -> None:
         out_dir = Path(out_path).parent
         if not out_dir.exists():
             console.print(
-                f"[red]Error:[/red] Output directory does not exist: {out_dir}"
+                f"[red]Error:[/red] Output directory does not exist: {rich_escape(out_dir)}"
             )
-            return
+            return False
 
         html = render_html(result)
         atomic_write_text(out_path, html)
+        return True
     except Exception as e:
-        console.print(f"[yellow]HTML export unavailable:[/yellow] {e}")
+        console.print(f"[yellow]HTML export unavailable:[/yellow] {rich_escape(e)}")
+        return False
 
 
 # ─────────────────────────────────────────────────────────────────

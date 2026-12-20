@@ -14,11 +14,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import math
 import os
 import time as _time
 from html import escape as _html_escape
 from pathlib import Path
+
+from ._constants import (
+    DISPLAY_HIGH_NULL_PCT,
+    ID_UNIQUE_PCT,
+    is_int_type,
+    is_numeric_type,
+)
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -117,7 +125,7 @@ def _sparkline_svg(col, color: str) -> str:
     min_h = 1.5
 
     hist_bins = list(getattr(col, "histogram_bins", []))
-    if col.type_str in ("int", "float") and hist_bins and any(hist_bins):
+    if is_numeric_type(col.type_str) and hist_bins and any(hist_bins):
         heights = []
         max_b = max(hist_bins) or 1
         for b in hist_bins:
@@ -153,7 +161,7 @@ def _sparkline_svg(col, color: str) -> str:
 def _col_flag(col) -> tuple:
     """Classify a column and return (label, text_color, bg_color, sparkline_color)."""
     # High null
-    if (col.null_pct or 0.0) > 20:
+    if (col.null_pct or 0.0) > DISPLAY_HIGH_NULL_PCT:
         return ("high null", "#922323", "#FBE9E9", "#922323")
     # Constant
     if col.is_constant:
@@ -162,13 +170,13 @@ def _col_flag(col) -> tuple:
     if (
         col.unique_approx is not None
         and col.unique_approx <= 3
-        and col.type_str == "int"
+        and is_int_type(col.type_str)
         and col.val_min == 0
         and col.val_max == 1
     ):
         return ("ml target", "#2E5A0D", "#EBF4E0", "#2E5A0D")
     # ID / sequence column
-    if col.type_str == "int" and (col.unique_pct or 0.0) > 95:
+    if is_int_type(col.type_str) and (col.unique_pct or 0.0) > ID_UNIQUE_PCT:
         return ("id col", "#15497F", "#E8F1FA", "#15497F")
     # Outlier
     # FIX BUG-28: Use the centralized is_outlier_column() function.
@@ -207,21 +215,11 @@ def _render_warning_html(w: dict) -> str:
     col_name = _esc(w["column"])
     raw_msg = w["message"]
 
-    if w["category"] == "outlier":
-        import re
-
-        match = re.search(r"max\s+value\s+\((.*?)\)\s+is\s+(.*)", raw_msg)
-        if match:
-            val_part, text_part = match.groups()
-            msg = f"<code>{col_name}</code> &mdash; max {_esc('(' + val_part + ')')} is {_esc(text_part)}. outliers likely."
-        else:
-            msg = f"<code>{col_name}</code> &mdash; {_esc(raw_msg)}. outliers likely."
-    elif w["category"] == "null" or w["category"] == "target":
-        msg = f"<code>{col_name}</code> &mdash; {_esc(raw_msg)}."
-    elif w["category"] == "id":
-        msg = f"<code>{col_name}</code> &mdash; {_esc(raw_msg)}. looks like an ID / sequence column."
-    elif w["category"] == "constant":
-        msg = f"<code>{col_name}</code> &mdash; {_esc(raw_msg)}."
+    if w["category"] in ("id_like", "id_like_string", "id"):
+        suffix = (
+            "" if "id" in raw_msg.lower() else " Looks like an ID / sequence column."
+        )
+        msg = f"<code>{col_name}</code> &mdash; {_esc(raw_msg)}.{suffix}"
     else:
         msg = f"<code>{col_name}</code> &mdash; {_esc(raw_msg)}"
 
@@ -274,11 +272,11 @@ _CHEVRON_SVG = (
 def _render_column_row(idx: int, col) -> str:
     """Render a column as a table row + hidden detail row."""
     flag_label, flag_color, flag_bg, spark_color = _col_flag(col)
-    is_numeric = col.type_str in ("int", "float")
+    is_numeric = is_numeric_type(col.type_str)
 
     # Null color
     null_pct_val = col.null_pct if col.null_pct is not None else 0.0
-    null_color = "#922323" if null_pct_val > 20 else "#6B6A65"
+    null_color = "#922323" if null_pct_val > DISPLAY_HIGH_NULL_PCT else "#6B6A65"
 
     # Mean display
     if is_numeric:
@@ -291,7 +289,7 @@ def _render_column_row(idx: int, col) -> str:
 
     # Detail grid values
     if is_numeric:
-        is_int = col.type_str == "int"
+        is_int = is_int_type(col.type_str)
         min_str = (
             _esc(_fmt(col.val_min, is_int)) if col.val_min is not None else "&mdash;"
         )
@@ -343,7 +341,7 @@ def _render_column_row(idx: int, col) -> str:
         f'          <td class="col-name">{_esc(col.name)}</td>\n'
         f'          <td class="col-type">{_esc(col.type_str)}</td>\n'
         f'          <td class="col-nulls" style="color:{null_color}">'
-        f"{_esc(f'{col.null_pct:.1f}%')}</td>\n"
+        f"{_esc(f'{col.null_pct:.1f}%' if getattr(col, 'null_pct', None) is not None else 'N/A')}</td>\n"
         f'          <td class="col-mean">{mean_str}</td>\n'
         f'          <td class="col-spark">{sparkline}</td>\n'
         f'          <td class="col-flag"><span class="pill" '
@@ -708,17 +706,23 @@ def report(data, output: str | None = None, out_file: str | None = None) -> str:
     )
     from zedda import __version__
 
+    def _plain_escape(val: str) -> str:
+        return str(val)
+
+    rich_escape: Callable[[str], str]
+
     # Try importing Rich for pretty terminal feedback
     try:
         from rich.console import Console
-        from rich.markup import escape as rich_escape
+        from rich.markup import escape as _rich_escape
 
         _con = Console()
         _rich = True
+        rich_escape = _rich_escape
     except ImportError:
         _con = None
         _rich = False
-        rich_escape = str
+        rich_escape = _plain_escape
 
     def _print(msg):
         if _rich and _con:
@@ -779,39 +783,41 @@ def report(data, output: str | None = None, out_file: str | None = None) -> str:
 
         # Determine output path
         if output is None and out_file is None:
-            output = f"{stem}_report.html"
+            out_path = f"{stem}_report.html"
         elif output is None:
-            output = out_file
+            out_path = str(out_file)
+        else:
+            out_path = str(output)
 
         # Write file atomically
         from ._format import atomic_write_text
 
-        atomic_write_text(output, html)
+        atomic_write_text(out_path, html)
 
-        file_size = os.path.getsize(output)
+        file_size = os.path.getsize(out_path)
         size_str = (
             f"{file_size / 1024:.0f} KB"
             if file_size < 1024 * 1024
             else f"{file_size / (1024 * 1024):.1f} MB"
         )
-        file_uri = Path(output).resolve().as_uri()
+        file_uri = Path(out_path).resolve().as_uri()
 
         if _rich and _con:
             from rich.text import Text
 
-            link_text = Text(str(output), style=f"link {file_uri}")
+            link_text = Text(str(out_path), style=f"link {file_uri}")
             _con.print(
                 "\n[bold green]Report saved[/bold green]   ",
                 link_text,
                 f" ({size_str})",
             )
         else:
-            _print(f"\nReport saved   {output} ({size_str})")
+            _print(f"\nReport saved   {out_path} ({size_str})")
         _print(
             "[dim]No external requests  |  opens offline  |  share via email/Slack[/dim]\n"
         )
 
-        return str(Path(output).resolve())
+        return str(Path(out_path).resolve())
 
     finally:
         if is_temp:

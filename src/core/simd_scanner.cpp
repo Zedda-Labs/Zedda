@@ -341,4 +341,106 @@ ScanFn get_active_scanner() noexcept {
     return cached;
 }
 
+void split_unquoted_scalar(const char* line, size_t len, char delim,
+                           std::vector<std::string_view>& fields) {
+    fields.clear();
+    if (len == 0) {
+        fields.emplace_back(line, 0);
+        return;
+    }
+    size_t field_start = 0;
+    for (size_t pos = 0; pos < len; ++pos) {
+        if (line[pos] == delim) {
+            fields.emplace_back(line + field_start, pos - field_start);
+            field_start = pos + 1;
+        }
+    }
+    fields.emplace_back(line + field_start, len - field_start);
+}
+
+#if defined(__AVX2__) || (defined(_MSC_VER) && defined(_M_AVX2)) \
+    || ((defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) \
+        && (defined(__x86_64__) || defined(__i386__)))
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) \
+    && (defined(__x86_64__) || defined(__i386__))
+__attribute__((target("avx2")))
+#endif
+void split_unquoted_avx2(const char* line, size_t len, char delim,
+                         std::vector<std::string_view>& fields) {
+    fields.clear();
+    if (len == 0) {
+        fields.emplace_back(line, 0);
+        return;
+    }
+
+    const __m256i v_delim = _mm256_set1_epi8(delim);
+    size_t pos = 0;
+    size_t field_start = 0;
+
+    while (pos + 32 <= len) {
+        if (pos + 256 < len) {
+#if defined(_MSC_VER)
+            _mm_prefetch(reinterpret_cast<const char*>(line + pos + 256), _MM_HINT_T0);
+#elif defined(__GNUC__) || defined(__clang__)
+            __builtin_prefetch(line + pos + 256, 0, 3);
+#endif
+        }
+
+        __m256i chunk = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(line + pos)
+        );
+        uint32_t mask = static_cast<uint32_t>(
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, v_delim))
+        );
+        while (mask != 0) {
+#if defined(_MSC_VER)
+            unsigned long idx;
+            _BitScanForward(&idx, static_cast<unsigned long>(mask));
+            size_t dpos = pos + static_cast<size_t>(idx);
+#else
+            size_t dpos = pos + static_cast<size_t>(__builtin_ctz(mask));
+#endif
+            fields.emplace_back(line + field_start, dpos - field_start);
+            field_start = dpos + 1;
+            mask &= (mask - 1);
+        }
+        pos += 32;
+    }
+
+    while (pos < len) {
+        if (line[pos] == delim) {
+            fields.emplace_back(line + field_start, pos - field_start);
+            field_start = pos + 1;
+        }
+        ++pos;
+    }
+    fields.emplace_back(line + field_start, len - field_start);
+}
+
+#else
+
+void split_unquoted_avx2(const char* line, size_t len, char delim,
+                         std::vector<std::string_view>& fields) {
+    split_unquoted_scalar(line, len, delim, fields);
+}
+
+#endif
+
+SplitDelimFn get_active_delim_splitter() noexcept {
+    static std::once_flag flag;
+    static SplitDelimFn cached = nullptr;
+    std::call_once(flag, []() {
+        const char* force = std::getenv("ZEDDA_FORCE_SCALAR");
+        if (force && force[0] == '1') {
+            cached = split_unquoted_scalar;
+        } else if (has_avx2()) {
+            cached = split_unquoted_avx2;
+        } else {
+            cached = split_unquoted_scalar;
+        }
+    });
+    return cached;
+}
+
 } // namespace zedda

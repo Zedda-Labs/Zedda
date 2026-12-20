@@ -85,16 +85,22 @@ def scan_arrow(
     total_rows = pf.metadata.num_rows
     num_row_groups = pf.metadata.num_row_groups
 
-    # ── Stratified sampling: pick 6 representative row groups ─────
-    if num_row_groups <= 6 or not is_sampled:
+    if is_sampled and sample_size <= 0:
+        raise ValueError("sample_size must be greater than zero")
+
+    # ── Stratified sampling honoring sample_size ──────────────────
+    if not is_sampled or sample_size >= total_rows:
         selected_groups = list(range(num_row_groups))
-        final_is_sampled = False
+        rows_to_read = total_rows
+    elif num_row_groups <= 6:
+        selected_groups = list(range(num_row_groups))
+        rows_to_read = min(sample_size, total_rows)
     else:
         mid = num_row_groups // 2
         selected_groups = sorted(
             {0, 1, mid - 1, mid, num_row_groups - 2, num_row_groups - 1}
         )
-        final_is_sampled = True
+        rows_to_read = min(sample_size, total_rows)
 
     profiler = (
         core_module.ArrowProfiler(path, total_rows, True)
@@ -103,9 +109,17 @@ def scan_arrow(
     )
 
     # ── Stream selected row groups to C++ via Arrow C Data Interface ──
+    rows_read = 0
     for rg_idx in selected_groups:
+        if rows_read >= rows_to_read:
+            break
         rg = pf.read_row_group(rg_idx)
         for batch in rg.to_batches(max_chunksize=65_536):
+            if rows_read >= rows_to_read:
+                break
+            if batch.num_rows > rows_to_read - rows_read:
+                batch = batch.slice(0, rows_to_read - rows_read)
+            rows_read += batch.num_rows
             schema_buf = (ctypes.c_uint8 * _ARROW_SCHEMA_SIZE)()
             array_buf = (ctypes.c_uint8 * _ARROW_ARRAY_SIZE)()
             ptr_schema = ctypes.addressof(schema_buf)
@@ -119,12 +133,15 @@ def scan_arrow(
             profiler.consume_batch(ptr_schema, ptr_array)
             del schema_buf, array_buf
 
+    final_is_sampled = is_sampled and (rows_read < total_rows)
     profile_obj = profiler.finalize()
 
     # ── Parquet Footer Cheat Code ─────────────────────────────────
     from ._adapters._arrow_utils import extract_parquet_column_footer_stats
 
     num_cols = profile_obj.num_cols
+    footer_nulls_total = 0
+    all_footer_ok = True
     for i in range(num_cols):
         col = profile_obj.columns[i]
         footer_ok, exact_nulls, exact_min, exact_max = (
@@ -132,6 +149,7 @@ def scan_arrow(
         )
 
         if footer_ok:
+            footer_nulls_total += exact_nulls
             col.null_count = exact_nulls
             col.null_pct = (exact_nulls / total_rows * 100.0) if total_rows > 0 else 0.0
             col.non_null_count = total_rows - exact_nulls
@@ -140,7 +158,9 @@ def scan_arrow(
                 exact_min is not None
                 and exact_max is not None
                 and isinstance(exact_min, (int, float))
+                and not isinstance(exact_min, bool)
                 and isinstance(exact_max, (int, float))
+                and not isinstance(exact_max, bool)
             ):
                 if isinstance(exact_min, int) and isinstance(exact_max, int):
                     col.is_pure_int64 = True
@@ -149,14 +169,22 @@ def scan_arrow(
                 col.val_min = float(exact_min)
                 col.val_max = float(exact_max)
                 col.range = float(exact_max) - float(exact_min)
+        else:
+            all_footer_ok = False
+
+    if all_footer_ok and num_cols > 0 and total_rows > 0:
+        profile_obj.total_null_cells = footer_nulls_total
+        profile_obj.total_cells = total_rows * num_cols
+        profile_obj.overall_null_pct = (
+            footer_nulls_total / (total_rows * num_cols)
+        ) * 100.0
 
     profile_obj.scan_time_ms = (time.perf_counter() - t0) * 1000.0
     profile_obj.is_sampled = final_is_sampled
 
     if final_is_sampled:
-        scanned_rows = profile_obj.num_rows
-        _sampled_info_set(path, (scanned_rows, total_rows))
-        profile_obj.num_rows = scanned_rows
+        _sampled_info_set(path, (rows_read, total_rows))
+        profile_obj.num_rows = total_rows
     else:
         profile_obj.num_rows = total_rows
 

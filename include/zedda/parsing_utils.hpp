@@ -34,12 +34,17 @@ namespace zedda {
 static inline bool fast_atoi64(const char* s, size_t len, int64_t& out, uint64_t& out_u, bool& is_unsigned) {
     if (len == 0) return false;
     size_t start = 0;
+    while (start < len && std::isspace(static_cast<unsigned char>(s[start]))) {
+        ++start;
+    }
+    if (start == len) return false;
+
     bool negative = false;
-    if (s[0] == '-') {
+    if (s[start] == '-') {
         negative = true;
-        start = 1;
-    } else if (s[0] == '+') {
-        start = 1;
+        ++start;
+    } else if (s[start] == '+') {
+        ++start;
     }
     
     // Strip trailing whitespace
@@ -233,10 +238,36 @@ static inline bool fast_is_null(const char* s, size_t len) {
     }
 }
 
+static inline bool fast_looks_like_datetime(const char* s, size_t len) {
+    if (len < 8 || len > 64) return false;
+    bool has_date_sep = false;
+    bool has_time_sep = false;
+    int  digits = 0;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c >= '0' && c <= '9') {
+            ++digits;
+        } else if (c == '-' || c == '/') {
+            has_date_sep = true;
+        } else if (c == ':' || c == 'T' || c == 'Z' || c == '+' || c == '.' || c == ' ') {
+            if (c == ':' || c == 'T') has_time_sep = true;
+        } else {
+            return false;
+        }
+    }
+    return has_date_sep && digits >= 6 && (has_time_sep || digits >= 6);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  fast_detect_type — infer ColumnType from char* (no alloc)
 // ─────────────────────────────────────────────────────────────────────────────
 static inline ColumnType fast_detect_type(const char* s, size_t len) {
+    size_t lead = 0;
+    while (lead < len && std::isspace(static_cast<unsigned char>(s[lead]))) ++lead;
+    size_t trail = len;
+    while (trail > lead && std::isspace(static_cast<unsigned char>(s[trail - 1]))) --trail;
+    s += lead;
+    len = trail - lead;
     if (len == 0) return ColumnType::UNKNOWN;
 
     // Boolean literals

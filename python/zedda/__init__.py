@@ -38,7 +38,7 @@ class DatasetProfileWrapper:
     def __getattr__(self, name):
         return getattr(self.canonical_profile, name)
 
-    @property
+    @property  # type: ignore[misc]
     def __class__(self):
         from ._models import DatasetProfile
 

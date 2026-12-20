@@ -9,6 +9,7 @@ Internal — not part of the public API.
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import re
 import sys
@@ -42,6 +43,31 @@ def redact_secrets(text: str) -> str:
     return _SECRET_PATTERNS.sub(_mask, str(text))
 
 
+def rich_escape(value: Any) -> str:
+    """Escape Rich console markup tags so untrusted strings render literally."""
+    s = str(value)
+    try:
+        from rich.markup import escape as _rich_escape
+
+        return str(_rich_escape(s))
+    except Exception:
+        return s.replace("[", "\\[")
+
+
+def sha256_file(path: str | Path, chunk_size: int = 1024 * 1024) -> str:
+    """Compute SHA-256 hex digest using bounded chunked streaming I/O."""
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def atomic_write_text(
     target_path: str | Path, content: str, encoding: str = "utf-8"
 ) -> Path:
@@ -65,8 +91,10 @@ def atomic_write_text(
     return resolved
 
 
-def format_num(val: float, is_integer: bool = False) -> str:
+def format_num(val: float | int | None, is_integer: bool = False) -> str:
     """Format a numeric value for clean terminal display."""
+    if val is None or not math.isfinite(val):
+        return "N/A"
     if val == 0.0:
         return "0"
     if is_integer:
@@ -152,8 +180,8 @@ def render_sparkline_text(histogram_bins: list[int] | tuple | Any) -> str:
         if enc_norm in ("cp1252", "cp437", "cp850", "ascii", "charmap"):
             blocks = (" ", ".", ":", "-", "+", "=", "#", "%", "@")
         else:
-            " ▂▃▄▅▆▇█".encode(encoding)
-            blocks = (" ", " ", "▂", "▃", "▄", "▅", "▆", "▇", "█")
+            " ▁▂▃▄▅▆▇█".encode(encoding)
+            blocks = (" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█")
     except (UnicodeEncodeError, LookupError):
         blocks = (" ", ".", ":", "-", "+", "=", "#", "%", "@")
 
@@ -240,6 +268,12 @@ def render_shape_descriptor(col: Any, total_rows: int = 0) -> str:
 
     v_sep = "│" if has_unicode else "|"
 
+    if getattr(col, "valid_count", 1) == 0 or (total_rows > 0 and non_null == 0):
+        return "All-Null"
+
+    skew = getattr(col, "skewness", 0.0)
+    skew = 0.0 if skew is None or not math.isfinite(skew) else float(skew)
+
     # 1. Discrete / Binary Column handling (unique <= 5)
     if uniq > 0 and uniq <= 5:
         mean_v = getattr(col, "mean", None)
@@ -259,16 +293,16 @@ def render_shape_descriptor(col: Any, total_rows: int = 0) -> str:
 
         return f"Discrete ({int(uniq)} vals)"
 
-    # 2. High Cardinality / ID Column handling
-    if total_rows > 0 and (
-        uniq >= total_rows or getattr(col, "is_high_cardinality", False)
+    # 2. High Cardinality / ID Column handling (symmetric continuous or ID-like)
+    if (
+        total_rows > 0
+        and abs(skew) <= 0.5
+        and (uniq >= total_rows or getattr(col, "is_high_cardinality", False))
     ):
         icon = "▰ " if has_unicode else ""
         return f"{icon}Uniform"
 
     # 3. Continuous Column handling via Skewness & Distribution
-    skew = getattr(col, "skewness", 0.0)
-
     if skew > 1.2:
         icon = "📉 " if has_unicode else ""
         return f"{icon}Right-Skewed"

@@ -10,6 +10,17 @@ from __future__ import annotations
 
 from typing import Any
 
+from ._constants import (
+    HIGH_CARDINALITY_UNIQUE_APPROX,
+    ID_UNIQUE_PCT,
+    NULL_HIGH_PCT,
+    NULL_IMPUTE_PCT,
+    STR_ID_UNIQUE_PCT,
+    is_int_type,
+    is_numeric_type,
+    is_text_or_unknown_type,
+)
+
 
 def is_outlier_column(col) -> bool:
     """Check if a column has extreme outlier characteristics.
@@ -21,27 +32,30 @@ def is_outlier_column(col) -> bool:
     __init__.py (lines 150-165, 968-978, 999-1009, 1700-1708,
     2162-2169, 3479-3489 in the original).
     """
-    mult = 4.0 if getattr(col, "unique_approx", 0) <= 10 else 10.0
+    if not is_numeric_type(getattr(col, "type_str", None)):
+        return False
+    mean = getattr(col, "mean", None)
+    val_max = getattr(col, "val_max", None)
+    val_min = getattr(col, "val_min", None)
+    unique = getattr(col, "unique_approx", None)
+    if mean is None or val_max is None or val_min is None or unique is None:
+        return False
+    mult = 4.0 if unique <= 10 else 10.0
     return (
-        col.type_str in ("int", "float")
-        and col.mean > 0
-        and col.unique_approx >= 4
-        and col.val_max > 10
-        and col.val_max > col.mean * mult
+        mean > 0
+        and unique >= 4
+        and val_max > 10
+        and val_max > mean * mult
         and "ratio" not in col.name.lower()
         and "pct" not in col.name.lower()
-        and not (col.mean < 2.0)
+        and not (mean < 2.0)
         and not (
-            col.type_str == "int"
-            and col.unique_approx < 15
-            and col.val_min >= 0
-            and col.val_max <= 500
+            is_int_type(col.type_str)
+            and unique < 15
+            and val_min >= 0
+            and val_max <= 500
         )
-        and not (
-            col.type_str == "int"
-            and col.val_min == 0
-            and col.val_max <= col.unique_approx + 5
-        )
+        and not (is_int_type(col.type_str) and val_min == 0 and val_max <= unique + 5)
     )
 
 
@@ -59,28 +73,42 @@ def detect_column_issues(col, p) -> list:
             {"type": "type_mismatch", "severity": "critical", "action": "drop_invalid"}
         )
 
-    if col.null_pct > 50:
+    if col.null_pct > NULL_HIGH_PCT:
         issues.append({"type": "high_nulls", "severity": "critical", "action": "drop"})
-    elif col.null_pct > 5:
+    elif col.null_pct > NULL_IMPUTE_PCT:
         issues.append(
             {"type": "moderate_nulls", "severity": "critical", "action": "impute"}
         )
 
     is_outlier = is_outlier_column(col)
+    not_single_const = not getattr(col, "is_constant", False)
 
-    if col.type_str == "int" and col.unique_pct > 95 and not is_outlier:
+    if (
+        not_single_const
+        and is_int_type(col.type_str)
+        and col.unique_pct > ID_UNIQUE_PCT
+        and not is_outlier
+    ):
         issues.append({"type": "id_like", "severity": "critical", "action": "drop"})
 
-    if col.type_str in ("str", "unknown") and col.unique_pct > 80:
+    if (
+        not_single_const
+        and is_text_or_unknown_type(col.type_str)
+        and (col.unique_pct or 0.0) > STR_ID_UNIQUE_PCT
+    ):
         issues.append(
             {"type": "id_like_string", "severity": "warning", "action": "drop"}
         )
-    elif col.type_str in ("str", "unknown") and col.unique_approx > 50:
+    elif (
+        is_text_or_unknown_type(col.type_str)
+        and col.unique_approx is not None
+        and col.unique_approx > HIGH_CARDINALITY_UNIQUE_APPROX
+    ):
         issues.append(
             {"type": "high_cardinality", "severity": "warning", "action": "encode"}
         )
 
-    if col.is_constant and col.null_pct <= 50:
+    if col.is_constant and col.null_pct <= NULL_HIGH_PCT:
         issues.append({"type": "constant", "severity": "info", "action": "drop"})
 
     if is_outlier:
@@ -133,7 +161,7 @@ def get_fix_action(col, issue: dict) -> dict:
         res["evidence_metric"] = {"null_pct": col.null_pct}
     elif itype == "moderate_nulls":
         res["message"] = f"{col.null_pct:.1f}% nulls"
-        if col.type_str in ("int", "float"):
+        if is_numeric_type(col.type_str):
             res["fix_action"] = "Impute with median."
             res["fix_code"] = (
                 f"df[{safe}] = pd.to_numeric(df[{safe}], errors='coerce'); "
@@ -176,13 +204,17 @@ def get_fix_action(col, issue: dict) -> dict:
         res["comment"] = "constant value"
         res["evidence_metric"] = {"is_constant": True}
     elif itype == "outlier":
-        res["message"] = f"Extreme outliers (max {col.val_max:.1f} > 10x mean)"
+        vmax = 0.0 if col.val_max is None else col.val_max
+        mult_label = (
+            4 if (col.unique_approx is not None and col.unique_approx <= 10) else 10
+        )
+        res["message"] = f"Extreme outliers (max {vmax:.1f} > {mult_label}x mean)"
         res["fix_action"] = "Clip at 99th percentile."
         res["fix_code"] = (
             f"upper = df[{safe}].quantile(0.99); "
             f"df[{safe}] = df[{safe}].clip(upper=upper)"
         )
-        res["comment"] = f"max={col.val_max:.1f} is >10x mean"
+        res["comment"] = f"max={vmax:.1f} is >{mult_label}x mean"
         res["evidence_metric"] = {"val_max": col.val_max, "mean": col.mean}
 
     return res
@@ -292,7 +324,7 @@ def warnings(
     _console = console_obj
 
     p = scan(path, sample_size=sample_size, correlate=correlate)
-    from .__init__ import __version__
+    from . import __version__
 
     file_name = getattr(p, "file_name", str(path))
     safe_file_name = rich_escape(str(file_name))
@@ -316,7 +348,7 @@ def warnings(
 
     if not all_warnings:
         _console.print("  [green]✓  No warnings — data looks clean![/green]\n")
-        return
+        return None
 
     # Severity summary line
     parts = []

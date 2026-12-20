@@ -180,8 +180,18 @@ NB_MODULE(fasteda_core, m) {
              nb::arg("file_name"),
              nb::arg("total_rows"),
              nb::arg("correlate") = false)
-        .def("consume_batch", &ArrowProfiler::consume_batch, nb::arg("schema_ptr"), nb::arg("array_ptr"))
-        .def("finalize", &ArrowProfiler::finalize);
+        .def("consume_batch",
+             [](ArrowProfiler& self, uintptr_t schema_ptr, uintptr_t array_ptr) {
+                 nb::gil_scoped_release guard;
+                 self.consume_batch(schema_ptr, array_ptr);
+             },
+             nb::arg("schema_ptr"),
+             nb::arg("array_ptr"))
+        .def("finalize",
+             [](ArrowProfiler& self) {
+                 nb::gil_scoped_release guard;
+                 return self.finalize();
+             });
 
     // ── Utility ───────────────────────────────────────────────────
     m.def("is_null_token", [](const std::string& s) {

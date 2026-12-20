@@ -34,17 +34,64 @@ struct ColumnPairAccumulator {
     double  c_xy     = 0.0;    // Σ(x - mean_x)(y - mean_y)  (co-moment)
 
     void update(double x, double y) {
-        ++n;
-        double dx = x - mean_x;
-        mean_x += dx / static_cast<double>(n);
-        double dy = y - mean_y;
-        mean_y += dy / static_cast<double>(n);
-        // Use the new mean for dy to match Welford's co-moment formula
-        // (Pébay 2008, parallel form). The difference is O(1/n²) per step
-        // and cancels out over a long enough stream.
+        const double inv_n = 1.0 / static_cast<double>(++n);
+        const double dx = x - mean_x;
+        mean_x += dx * inv_n;
+        const double dy = y - mean_y;
+        mean_y += dy * inv_n;
         c_xy += dx * (y - mean_y);
         c_xx += dx * (x - mean_x);
         c_yy += dy * (y - mean_y);
+    }
+
+    void merge_stats(int64_t n_B, double mx_B, double my_B,
+                     double cxx_B, double cyy_B, double cxy_B) {
+        if (n_B <= 0) return;
+        if (n == 0) {
+            n = n_B;
+            mean_x = mx_B;
+            mean_y = my_B;
+            c_xx = cxx_B;
+            c_yy = cyy_B;
+            c_xy = cxy_B;
+            return;
+        }
+        const double dnA = static_cast<double>(n);
+        const double dnB = static_cast<double>(n_B);
+        const double total = dnA + dnB;
+        const double dx = mx_B - mean_x;
+        const double dy = my_B - mean_y;
+        const double factor = (dnA * dnB) / total;
+        mean_x += dx * (dnB / total);
+        mean_y += dy * (dnB / total);
+        c_xx += cxx_B + dx * dx * factor;
+        c_yy += cyy_B + dy * dy * factor;
+        c_xy += cxy_B + dx * dy * factor;
+        n += n_B;
+    }
+
+    void update_block_clean(const double* xs, const double* ys, size_t m) {
+        if (m == 0) return;
+        double sx = 0.0;
+        double sy = 0.0;
+        for (size_t r = 0; r < m; ++r) {
+            sx += xs[r];
+            sy += ys[r];
+        }
+        const double inv_m = 1.0 / static_cast<double>(m);
+        const double mx = sx * inv_m;
+        const double my = sy * inv_m;
+        double cxx = 0.0;
+        double cyy = 0.0;
+        double cxy = 0.0;
+        for (size_t r = 0; r < m; ++r) {
+            const double dx = xs[r] - mx;
+            const double dy = ys[r] - my;
+            cxx += dx * dx;
+            cyy += dy * dy;
+            cxy += dx * dy;
+        }
+        merge_stats(static_cast<int64_t>(m), mx, my, cxx, cyy, cxy);
     }
 
     // Pearson r — returns value in [-1, +1]
@@ -55,9 +102,13 @@ struct ColumnPairAccumulator {
         // Welford covariance / variance — always non-negative for c_xx/c_yy.
         if (c_xx <= 0.0 || c_yy <= 0.0) return 0.0;  // constant column
 
-        double den = std::sqrt(c_xx * c_yy);
-        if (den < 1e-10) return 0.0;
-        return c_xy / den;
+        double den = std::sqrt(c_xx) * std::sqrt(c_yy);
+        if (den <= 0.0 || !std::isfinite(den)) return 0.0;
+        double r = c_xy / den;
+        if (!std::isfinite(r)) return 0.0;
+        if (r > 1.0) return 1.0;
+        if (r < -1.0) return -1.0;
+        return r;
     }
 };
 

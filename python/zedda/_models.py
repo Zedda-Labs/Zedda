@@ -54,6 +54,15 @@ class Metric:
         }
 
 
+from ._constants import (
+    DISPLAY_HIGH_NULL_PCT,
+    is_float_type,
+    is_int_type,
+    is_numeric_type,
+    is_string_like_type,
+)
+
+
 @dataclass(frozen=True)
 class ColumnProfile:
     name: str
@@ -74,6 +83,7 @@ class ColumnProfile:
     exact_int_sum_overflowed_val: bool = field(default=False, repr=False)
     null_count_val: int | None = field(default=None, repr=False)
     mean_str_len_val: float = field(default=0.0, repr=False)
+    total_count_val: int | None = field(default=None, repr=False)
 
     @property
     def is_pure_int64(self) -> bool:
@@ -111,25 +121,45 @@ class ColumnProfile:
     def type(self) -> str:
         return self.type_str
 
-    @property
-    def val_min(self) -> Any:
-        if (
-            self.type_str not in ("int", "float", "bool", "INTEGER", "FLOAT", "BOOLEAN")
-            or self.valid_count == 0
-        ):
+    def _resolve_extreme(self, metric_key: str, exact_val: Any) -> Any:
+        if not is_numeric_type(self.type_str, include_bool=True):
             return None
-        if self.is_pure_int64 and self.exact_int_min is not None:
-            return self.exact_int_min
-        m = self.metrics.get("min")
+        m = self.metrics.get(metric_key)
+        valid_m = self.metrics.get("valid_count")
+        footer_exact_over_sample = (
+            m is not None
+            and m.value is not None
+            and m.status == MetricStatus.EXACT
+            and m.method == "parquet_footer"
+            and (
+                self.valid_count == 0
+                or (
+                    m.coverage is not None
+                    and m.coverage.rows_examined > self.valid_count
+                )
+                or (valid_m is not None and valid_m.status == MetricStatus.SAMPLED)
+            )
+        )
+        if self.valid_count == 0 and not footer_exact_over_sample:
+            return None
+        if (
+            self.is_pure_int64
+            and exact_val is not None
+            and not footer_exact_over_sample
+        ):
+            return exact_val
         if m and m.value is not None:
-            if (
-                self.type_str in ("int", "INTEGER")
-                and isinstance(m.value, (int, float))
-                and float(m.value).is_integer()
-            ):
-                return int(m.value)
+            if is_int_type(self.type_str):
+                if isinstance(m.value, int) and not isinstance(m.value, bool):
+                    return m.value
+                if isinstance(m.value, float) and m.value.is_integer():
+                    return int(m.value)
             return m.value
         return None
+
+    @property
+    def val_min(self) -> Any:
+        return self._resolve_extreme("min", self.exact_int_min)
 
     @property
     def min(self) -> Any:
@@ -137,23 +167,7 @@ class ColumnProfile:
 
     @property
     def val_max(self) -> Any:
-        if (
-            self.type_str not in ("int", "float", "bool", "INTEGER", "FLOAT", "BOOLEAN")
-            or self.valid_count == 0
-        ):
-            return None
-        if self.is_pure_int64 and self.exact_int_max is not None:
-            return self.exact_int_max
-        m = self.metrics.get("max")
-        if m and m.value is not None:
-            if (
-                self.type_str in ("int", "INTEGER")
-                and isinstance(m.value, (int, float))
-                and float(m.value).is_integer()
-            ):
-                return int(m.value)
-            return m.value
-        return None
+        return self._resolve_extreme("max", self.exact_int_max)
 
     @property
     def max(self) -> Any:
@@ -162,7 +176,7 @@ class ColumnProfile:
     @property
     def mean(self) -> Any:
         if (
-            self.type_str not in ("int", "float", "bool", "INTEGER", "FLOAT", "BOOLEAN")
+            not is_numeric_type(self.type_str, include_bool=True)
             or self.valid_count == 0
         ):
             return None
@@ -172,7 +186,7 @@ class ColumnProfile:
     @property
     def std(self) -> Any:
         if (
-            self.type_str not in ("int", "float", "bool", "INTEGER", "FLOAT", "BOOLEAN")
+            not is_numeric_type(self.type_str, include_bool=True)
             or self.valid_count == 0
         ):
             return None
@@ -195,7 +209,10 @@ class ColumnProfile:
         m = self.metrics.get("sum")
         if m is not None:
             return m.status
-        if self.type_str in ("int", "INTEGER"):
+        valid_m = self.metrics.get("valid_count")
+        if valid_m is not None and valid_m.status == MetricStatus.SAMPLED:
+            return MetricStatus.SAMPLED
+        if is_int_type(self.type_str):
             if (
                 self.is_pure_int64
                 and not getattr(self, "exact_int_sum_overflowed_val", False)
@@ -203,7 +220,7 @@ class ColumnProfile:
             ):
                 return MetricStatus.EXACT
             return MetricStatus.APPROXIMATE
-        elif self.type_str in ("float", "FLOAT"):
+        elif is_float_type(self.type_str):
             return MetricStatus.APPROXIMATE
         return MetricStatus.UNSUPPORTED
 
@@ -215,17 +232,21 @@ class ColumnProfile:
     @property
     def type_mismatch_pct(self) -> float:
         m = self.metrics.get("null_pct")
-        if not m or not m.coverage or m.coverage.rows_total == 0:
+        if not m or not m.coverage or not m.coverage.rows_total:
             return 0.0
         return (m.parse_errors / m.coverage.rows_total) * 100.0
 
     @property
     def min_str_len(self) -> Any:
+        if not is_string_like_type(self.type_str) or self.valid_count == 0:
+            return None
         m = self.metrics.get("min_len")
         return m.value if m else None
 
     @property
     def max_str_len(self) -> Any:
+        if not is_string_like_type(self.type_str) or self.valid_count == 0:
+            return None
         m = self.metrics.get("max_len")
         return m.value if m else None
 
@@ -253,6 +274,14 @@ class ColumnProfile:
 
     @property
     def total_count(self) -> int:
+        null_pct_m = self.metrics.get("null_pct")
+        if null_pct_m and null_pct_m.coverage:
+            return null_pct_m.coverage.rows_examined
+        if self.total_count_val is not None:
+            return int(self.total_count_val)
+        valid_m = self.metrics.get("valid_count")
+        if valid_m and valid_m.coverage:
+            return valid_m.coverage.rows_examined
         if self.metrics:
             return next(iter(self.metrics.values())).coverage.rows_examined
         return 0
@@ -280,6 +309,8 @@ class ColumnProfile:
 
     @property
     def mean_str_len(self) -> Any:
+        if not is_string_like_type(self.type_str) or self.valid_count == 0:
+            return None
         m = self.metrics.get("mean_len")
         return m.value if m else self.mean_str_len_val
 
@@ -305,25 +336,38 @@ class ColumnProfile:
 
     @property
     def has_high_nulls(self) -> bool:
-        return self.null_pct > 20.0
+        return self.null_pct > DISPLAY_HIGH_NULL_PCT
 
     @property
     def is_constant(self) -> bool:
         if self.valid_count == 0:
             return False
-        return self.unique_exact == 1 or self.unique_approx == 1
+        return bool(self.unique_exact == 1 or self.unique_approx == 1)
 
     @property
     def unique_pct(self) -> float:
+        uniq = self.unique_approx
+        if uniq is None:
+            return 0.0
+        if "valid_count" in self.metrics and self.valid_count <= 0:
+            return 0.0
         unique_metric = self.metrics.get("unique")
         rows_examined = (
             unique_metric.coverage.rows_examined
             if unique_metric and unique_metric.coverage
             else self.total_count
         )
-        if self.unique_approx is not None and rows_examined > 0:
-            return (self.unique_approx / rows_examined) * 100.0
+        if rows_examined > 0:
+            return float((float(uniq) / rows_examined) * 100.0)
         return 0.0
+
+    @property
+    def unique_valid_pct(self) -> float:
+        uniq = self.unique_approx
+        valid = self.valid_count
+        if uniq is None or valid <= 0:
+            return 0.0
+        return float(min(100.0, (float(uniq) / valid) * 100.0))
 
     @property
     def valid_count(self) -> int:
@@ -364,7 +408,7 @@ class DatasetProfile:
             object.__setattr__(self, "file_name", self.file_name.replace("\\", "/"))
 
     def to_dict(self) -> dict[str, Any]:
-        serialized_corrs = []
+        serialized_corrs: list[Any] = []
         for cr in self.correlations:
             if isinstance(cr, dict):
                 serialized_corrs.append(cr)
@@ -404,12 +448,18 @@ class DatasetProfile:
 
     @property
     def num_numeric(self) -> int:
-        return len([c for c in self.columns if c.type_str in ("int", "float", "bool")])
+        return len(
+            [c for c in self.columns if is_numeric_type(c.type_str, include_bool=True)]
+        )
 
     @property
     def num_string(self) -> int:
         return len(
-            [c for c in self.columns if c.type_str not in ("int", "float", "bool")]
+            [
+                c
+                for c in self.columns
+                if not is_numeric_type(c.type_str, include_bool=True)
+            ]
         )
 
     @property

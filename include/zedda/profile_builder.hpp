@@ -54,6 +54,12 @@ private:
     ColumnProfile make_column_profile(const ColumnAccumulator& acc,
                                       const HyperLogLog&        hll,
                                       int64_t                   total_rows);
+    DatasetProfile assemble_base_profile(
+        std::vector<ColumnAccumulator>& final_accs,
+        const std::vector<HyperLogLog>& final_hlls,
+        int64_t                         total_rows,
+        double                          scan_time_ms,
+        bool                            is_sampled);
 };
 
 } // namespace zedda

@@ -39,7 +39,7 @@ class DataFrameAdapter(InputAdapter):
         self.correlate = kwargs.get("correlate", False)
         self.is_sampled = kwargs.get("is_sampled", False)
         self.sample_size = kwargs.get("sample_size")
-        self._profile = None
+        self._profile: Any = None
         self._exact_evidence: dict[str, dict[str, Any]] = {}
 
         # Check if pandas
@@ -146,7 +146,7 @@ class DataFrameAdapter(InputAdapter):
             for index, column_name in enumerate(table.column_names):
                 try:
                     if self._is_pandas:
-                        values = target_df[column_name].dropna().unique().tolist()
+                        values = target_df.iloc[:, index].dropna().unique().tolist()
                     else:
                         values = (
                             table.column(index).combine_chunks().drop_null().to_pylist()
