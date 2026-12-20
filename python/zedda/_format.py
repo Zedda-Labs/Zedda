@@ -49,7 +49,7 @@ def rich_escape(value: Any) -> str:
     try:
         from rich.markup import escape as _rich_escape
 
-        return _rich_escape(s)
+        return str(_rich_escape(s))
     except Exception:
         return s.replace("[", "\\[")
 

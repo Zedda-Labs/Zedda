@@ -129,13 +129,20 @@ def _ask_validate_path(path: str) -> None:
 
     # SEC-Q02: block system-critical root paths BEFORE os.path.exists()
     # to avoid filesystem existence probing on protected directories.
+    # Resolve both the candidate and blocked root (macOS maps /etc -> /private/etc).
+    abs_path = Path(os.path.abspath(path))
     real = Path(os.path.realpath(path))
     for blocked in _ASK_BLOCKED_ROOTS:
-        try:
-            real.relative_to(blocked)
-            raise PermissionError(f"Access to system path '{path}' is not allowed.")
-        except ValueError:
-            continue
+        blocked_real = Path(os.path.realpath(blocked))
+        for candidate in (abs_path, real):
+            for root in (blocked, blocked_real):
+                try:
+                    candidate.relative_to(root)
+                    raise PermissionError(
+                        f"Access to system path '{path}' is not allowed."
+                    )
+                except ValueError:
+                    continue
 
     # SEC-Q03: extension must be in the allowlist (checked before exists())
     ext = os.path.splitext(path)[1].lower()
