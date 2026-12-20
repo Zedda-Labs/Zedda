@@ -573,12 +573,13 @@ public:
             if (numA == 0 || o.val_max > val_max) val_max = o.val_max;
         }
 
-        // FIX C-L6: Merge string stats whenever EITHER side has STRING/DATETIME
-        // type (was: only when local type is STRING/DATETIME — silently dropped
-        // string stats from thread 5 if thread 0 saw INTEGER).
-        if (nB > 0 && (o.type == ColumnType::STRING || o.type == ColumnType::DATETIME
-                       || type == ColumnType::STRING || type == ColumnType::DATETIME)) {
-            if (nA == 0) {
+        // String stats merge: only merge sides that actually hold STRING/DATETIME data
+        // so non-string columns (e.g. BOOLEAN) don't dilute mean_str_len with 0.0.
+        int64_t strA = (orig_type == ColumnType::STRING || orig_type == ColumnType::DATETIME) ? nA : 0;
+        int64_t strB = (o.type == ColumnType::STRING || o.type == ColumnType::DATETIME) ? nB : 0;
+        if (strB > 0 && (o.type == ColumnType::STRING || o.type == ColumnType::DATETIME
+                         || type == ColumnType::STRING || type == ColumnType::DATETIME)) {
+            if (strA == 0) {
                 min_str_len  = o.min_str_len;
                 max_str_len  = o.max_str_len;
                 mean_str_len = o.mean_str_len;
@@ -586,29 +587,18 @@ public:
                 if (o.min_str_len < min_str_len) min_str_len = o.min_str_len;
                 if (o.max_str_len > max_str_len) max_str_len = o.max_str_len;
                 double ds = o.mean_str_len - mean_str_len;
-                mean_str_len += ds * static_cast<double>(nB) / static_cast<double>(nA + nB);
+                mean_str_len += ds * static_cast<double>(strB) / static_cast<double>(strA + strB);
             }
         }
 
         // ── Merge distinct string values ────────────────────────
-        flush_distinct();
         if (!distinct_overflowed && !o.distinct_overflowed) {
-            for (const auto& s : o.small_distinct_values) {
-                distinct_values.insert(s);
+            for (std::string_view sv : o.distinct_values) {
+                distinct_values.insert(sv);
                 if (distinct_values.size() > DISTINCT_VALUES_CAP) {
                     distinct_overflowed = true;
                     distinct_values.clear();
                     break;
-                }
-            }
-            if (!distinct_overflowed) {
-                for (const auto& s : o.distinct_values) {
-                    distinct_values.insert(s);
-                    if (distinct_values.size() > DISTINCT_VALUES_CAP) {
-                        distinct_overflowed = true;
-                        distinct_values.clear();
-                        break;
-                    }
                 }
             }
         } else {
@@ -694,7 +684,7 @@ public:
                         exact_uint_values.clear();
                         break;
                     }
-                } else {
+                } else if (!exact_numeric_overflowed) {
                     exact_numeric_values.insert(static_cast<double>(value));
                     if (exact_numeric_values.size() > EXACT_NUMERIC_CAP) {
                         exact_numeric_overflowed = true;
