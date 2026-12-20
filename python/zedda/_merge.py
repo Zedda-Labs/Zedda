@@ -207,7 +207,7 @@ def merge(
         )
     _console = console_obj
 
-    from .__init__ import __version__
+    from . import __version__
 
     n_files = len(paths)
 

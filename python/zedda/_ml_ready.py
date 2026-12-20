@@ -301,7 +301,7 @@ def ml_ready(
     check_sym = safe_symbol("✓", "[OK]")
     bullet = safe_symbol("·", "-")
 
-    from .__init__ import __version__
+    from . import __version__
 
     # Header
     _console.print(

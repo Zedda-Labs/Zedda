@@ -297,7 +297,7 @@ def warnings(
     _console = console_obj
 
     p = scan(path, sample_size=sample_size, correlate=correlate)
-    from .__init__ import __version__
+    from . import __version__
 
     file_name = getattr(p, "file_name", str(path))
     safe_file_name = rich_escape(str(file_name))
@@ -321,7 +321,7 @@ def warnings(
 
     if not all_warnings:
         _console.print("  [green]✓  No warnings — data looks clean![/green]\n")
-        return
+        return None
 
     # Severity summary line
     parts = []
