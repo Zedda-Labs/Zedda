@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <iostream>
 #include <cmath>
+#include <limits>
 #include <algorithm>
 
 namespace zedda {
@@ -208,6 +209,212 @@ double read_arrow_numeric(ArrowNumFormat nf, const void* raw, int64_t idx) {
     return 0.0;
 }
 
+ColumnType classify_arrow_format(std::string_view fmt) {
+    if (fmt == "c" || fmt == "C" || fmt == "s" || fmt == "S" ||
+        fmt == "i" || fmt == "I" || fmt == "l" || fmt == "L") {
+        return ColumnType::INTEGER;
+    }
+    if (fmt == "e" || fmt == "f" || fmt == "g") {
+        return ColumnType::FLOAT;
+    }
+    if (fmt == "b") {
+        return ColumnType::BOOLEAN;
+    }
+    if (fmt == "u" || fmt == "U" || fmt == "z" || fmt == "Z") {
+        return ColumnType::STRING;
+    }
+    if (fmt.length() >= 2 &&
+        (fmt.substr(0, 2) == "td" || fmt.substr(0, 2) == "tt" || fmt.substr(0, 2) == "ts")) {
+        return ColumnType::DATETIME;
+    }
+    return ColumnType::UNKNOWN;
+}
+
+template <typename IntT>
+bool read_signed_dict_index(const void* raw, int64_t idx, int64_t& out_idx) {
+    out_idx = static_cast<int64_t>(reinterpret_cast<const IntT*>(raw)[idx]);
+    return out_idx >= 0;
+}
+
+template <typename UIntT>
+bool read_unsigned_dict_index(const void* raw, int64_t idx, int64_t& out_idx) {
+    uint64_t v = static_cast<uint64_t>(reinterpret_cast<const UIntT*>(raw)[idx]);
+    if (v > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+    out_idx = static_cast<int64_t>(v);
+    return true;
+}
+
+bool extract_dict_index(ArrowNumFormat nf, const void* raw, int64_t idx, int64_t& out_idx) {
+    switch (nf) {
+        case ArrowNumFormat::I8:  return read_signed_dict_index<int8_t>(raw, idx, out_idx);
+        case ArrowNumFormat::U8:  return read_unsigned_dict_index<uint8_t>(raw, idx, out_idx);
+        case ArrowNumFormat::I16: return read_signed_dict_index<int16_t>(raw, idx, out_idx);
+        case ArrowNumFormat::U16: return read_unsigned_dict_index<uint16_t>(raw, idx, out_idx);
+        case ArrowNumFormat::I32: return read_signed_dict_index<int32_t>(raw, idx, out_idx);
+        case ArrowNumFormat::U32: return read_unsigned_dict_index<uint32_t>(raw, idx, out_idx);
+        case ArrowNumFormat::I64: return read_signed_dict_index<int64_t>(raw, idx, out_idx);
+        case ArrowNumFormat::U64: return read_unsigned_dict_index<uint64_t>(raw, idx, out_idx);
+        default: return false;
+    }
+}
+
+template <typename OffsetT>
+void consume_dict_varlen(
+    struct ArrowArray* child,
+    struct ArrowArray* dict_arr,
+    ArrowNumFormat index_nf,
+    const uint8_t* validity_bitmap,
+    int64_t num_rows,
+    ColumnAccumulator& acc,
+    HyperLogLog& hll)
+{
+    const void* idx_raw = (child->n_buffers > 1 && child->buffers) ? child->buffers[1] : nullptr;
+    const OffsetT* offsets = (dict_arr && dict_arr->n_buffers > 1 && dict_arr->buffers)
+        ? reinterpret_cast<const OffsetT*>(dict_arr->buffers[1]) : nullptr;
+    const char* str_data = (dict_arr && dict_arr->n_buffers > 2 && dict_arr->buffers)
+        ? reinterpret_cast<const char*>(dict_arr->buffers[2]) : nullptr;
+    const uint8_t* dict_valid = (dict_arr && dict_arr->n_buffers > 0 && dict_arr->buffers)
+        ? reinterpret_cast<const uint8_t*>(dict_arr->buffers[0]) : nullptr;
+
+    if (!idx_raw || !offsets || dict_arr->length <= 0) {
+        for (int64_t i = 0; i < num_rows; ++i) acc.update_null();
+        return;
+    }
+
+    static const uint64_t kEmptyStrHash = HyperLogLog::hash_string(std::string_view(""));
+    const int64_t dict_len = dict_arr->length;
+    const int64_t dict_off = dict_arr->offset;
+    std::vector<std::string_view> dict_views(static_cast<size_t>(dict_len));
+    std::vector<uint64_t> dict_hashes(static_cast<size_t>(dict_len), kEmptyStrHash);
+    std::vector<uint8_t> dict_is_null(static_cast<size_t>(dict_len), 0);
+
+    for (int64_t d = 0; d < dict_len; ++d) {
+        const int64_t adj_d = d + dict_off;
+        if (dict_valid && arrow_is_null(dict_valid, adj_d)) {
+            dict_is_null[static_cast<size_t>(d)] = 1;
+            continue;
+        }
+        const OffsetT start = offsets[adj_d];
+        const OffsetT len = offsets[adj_d + 1] - start;
+        if (str_data != nullptr && len > 0) {
+            std::string_view sv(str_data + start, static_cast<size_t>(len));
+            dict_views[static_cast<size_t>(d)] = sv;
+            dict_hashes[static_cast<size_t>(d)] = HyperLogLog::hash_string(sv);
+        }
+    }
+
+    const int64_t off = child->offset;
+    for (int64_t i = 0; i < num_rows; ++i) {
+        const int64_t adj_i = i + off;
+        if (validity_bitmap && arrow_is_null(validity_bitmap, adj_i)) {
+            acc.update_null();
+            continue;
+        }
+        int64_t didx = -1;
+        if (!extract_dict_index(index_nf, idx_raw, adj_i, didx) || didx < 0 || didx >= dict_len) {
+            acc.update_null();
+            continue;
+        }
+        const size_t ud = static_cast<size_t>(didx);
+        if (dict_is_null[ud]) {
+            acc.update_null();
+        } else if (acc.update_string_sv_hashed(dict_views[ud], dict_hashes[ud])) {
+            hll.add_hash(dict_hashes[ud]);
+        }
+    }
+}
+
+void consume_dict_col(
+    struct ArrowArray* child,
+    struct ArrowArray* dict_arr,
+    ArrowNumFormat index_nf,
+    ColumnType semantic_type,
+    std::string_view val_fmt,
+    const uint8_t* validity_bitmap,
+    int64_t num_rows,
+    ColumnAccumulator& acc,
+    HyperLogLog& hll)
+{
+    if (!dict_arr || index_nf == ArrowNumFormat::NONE) {
+        for (int64_t i = 0; i < num_rows; ++i) acc.update_null();
+        return;
+    }
+    if (semantic_type == ColumnType::STRING && (val_fmt == "u" || val_fmt == "z")) {
+        consume_dict_varlen<int32_t>(child, dict_arr, index_nf, validity_bitmap, num_rows, acc, hll);
+        return;
+    }
+    if (semantic_type == ColumnType::STRING && (val_fmt == "U" || val_fmt == "Z")) {
+        consume_dict_varlen<int64_t>(child, dict_arr, index_nf, validity_bitmap, num_rows, acc, hll);
+        return;
+    }
+
+    const void* idx_raw = (child->n_buffers > 1 && child->buffers) ? child->buffers[1] : nullptr;
+    const void* dict_buf1 = (dict_arr->n_buffers > 1 && dict_arr->buffers) ? dict_arr->buffers[1] : nullptr;
+    const uint8_t* dict_valid = (dict_arr->n_buffers > 0 && dict_arr->buffers)
+        ? reinterpret_cast<const uint8_t*>(dict_arr->buffers[0]) : nullptr;
+    if (!idx_raw || !dict_buf1 || dict_arr->length <= 0) {
+        for (int64_t i = 0; i < num_rows; ++i) acc.update_null();
+        return;
+    }
+
+    const int64_t off = child->offset;
+    const int64_t dict_len = dict_arr->length;
+    const int64_t dict_off = dict_arr->offset;
+    const ArrowNumFormat val_nf = get_num_format(val_fmt);
+
+    for (int64_t i = 0; i < num_rows; ++i) {
+        const int64_t adj_i = i + off;
+        if (validity_bitmap && arrow_is_null(validity_bitmap, adj_i)) {
+            acc.update_null();
+            continue;
+        }
+        int64_t didx = -1;
+        if (!extract_dict_index(index_nf, idx_raw, adj_i, didx) || didx < 0 || didx >= dict_len) {
+            acc.update_null();
+            continue;
+        }
+        const int64_t adj_d = didx + dict_off;
+        if (dict_valid && arrow_is_null(dict_valid, adj_d)) {
+            acc.update_null();
+            continue;
+        }
+        if (semantic_type == ColumnType::INTEGER) {
+            if (val_nf == ArrowNumFormat::U64) {
+                uint64_t uv = reinterpret_cast<const uint64_t*>(dict_buf1)[adj_d];
+                if (acc.update_uint64_track(uv)) hll.add(uv);
+            } else {
+                int64_t iv = 0;
+                switch (val_nf) {
+                    case ArrowNumFormat::I8:  iv = reinterpret_cast<const int8_t*>(dict_buf1)[adj_d]; break;
+                    case ArrowNumFormat::U8:  iv = reinterpret_cast<const uint8_t*>(dict_buf1)[adj_d]; break;
+                    case ArrowNumFormat::I16: iv = reinterpret_cast<const int16_t*>(dict_buf1)[adj_d]; break;
+                    case ArrowNumFormat::U16: iv = reinterpret_cast<const uint16_t*>(dict_buf1)[adj_d]; break;
+                    case ArrowNumFormat::I32: iv = reinterpret_cast<const int32_t*>(dict_buf1)[adj_d]; break;
+                    case ArrowNumFormat::U32: iv = reinterpret_cast<const uint32_t*>(dict_buf1)[adj_d]; break;
+                    case ArrowNumFormat::I64: iv = reinterpret_cast<const int64_t*>(dict_buf1)[adj_d]; break;
+                    default: iv = 0; break;
+                }
+                if (acc.update_int64_track(iv)) hll.add(iv);
+            }
+        } else if (semantic_type == ColumnType::FLOAT) {
+            double dv = read_arrow_numeric(val_nf, dict_buf1, adj_d);
+            if (acc.update_track(dv)) hll.add(dv);
+        } else if (semantic_type == ColumnType::BOOLEAN) {
+            const uint8_t* bits = reinterpret_cast<const uint8_t*>(dict_buf1);
+            uint64_t bit_i = static_cast<uint64_t>(adj_d);
+            double bv = (bits[bit_i >> 3] & (1u << (bit_i & 7u))) ? 1.0 : 0.0;
+            if (acc.update_track(bv)) hll.add(bv);
+        } else if (semantic_type == ColumnType::DATETIME) {
+            int64_t tv = (val_fmt == "tdD" || val_fmt == "tts" || val_fmt == "ttm")
+                ? static_cast<int64_t>(reinterpret_cast<const int32_t*>(dict_buf1)[adj_d])
+                : reinterpret_cast<const int64_t*>(dict_buf1)[adj_d];
+            if (acc.update_int64_track(tv)) hll.add(tv);
+        } else {
+            acc.update_null();
+        }
+    }
+}
+
 } // namespace
 
 ArrowProfiler::ArrowProfiler(const std::string& file_name, int64_t total_rows, bool correlate)
@@ -223,6 +430,8 @@ void ArrowProfiler::initialize_columns(struct ArrowSchema* schema) {
     accs_.resize(num_cols);
     hlls_.resize(num_cols);
     format_strings_.resize(num_cols);
+    is_dictionary_.assign(num_cols, false);
+    dict_value_formats_.resize(num_cols);
     unsupported_types_.resize(num_cols);
 
     int64_t numeric_cols = 0;
@@ -230,23 +439,24 @@ void ArrowProfiler::initialize_columns(struct ArrowSchema* schema) {
         struct ArrowSchema* child = schema->children[i];
         accs_[i].name = child->name ? child->name : "";
         format_strings_[i] = child->format ? child->format : "";
-        
+
+        if (child->dictionary != nullptr && child->dictionary->format != nullptr) {
+            is_dictionary_[i] = true;
+            dict_value_formats_[i] = child->dictionary->format;
+            ColumnType dict_type = classify_arrow_format(dict_value_formats_[i]);
+            accs_[i].type = dict_type;
+            if (dict_type == ColumnType::UNKNOWN) {
+                unsupported_types_[i] = "dict<" + dict_value_formats_[i] + ">";
+            }
+            continue;
+        }
+
         std::string_view fmt(format_strings_[i]);
-        if (fmt == "c" || fmt == "C" || fmt == "s" || fmt == "S" || 
-            fmt == "i" || fmt == "I" || fmt == "l" || fmt == "L") {
-            accs_[i].type = ColumnType::INTEGER;
+        ColumnType col_type = classify_arrow_format(fmt);
+        accs_[i].type = col_type;
+        if (col_type == ColumnType::INTEGER || col_type == ColumnType::FLOAT) {
             ++numeric_cols;
-        } else if (fmt == "e" || fmt == "f" || fmt == "g") {
-            accs_[i].type = ColumnType::FLOAT;
-            ++numeric_cols;
-        } else if (fmt == "b") {
-            accs_[i].type = ColumnType::BOOLEAN;
-        } else if (fmt == "u" || fmt == "U" || fmt == "z" || fmt == "Z") {
-            accs_[i].type = ColumnType::STRING;
-        } else if (fmt.length() >= 2 && (fmt.substr(0, 2) == "td" || fmt.substr(0, 2) == "tt" || fmt.substr(0, 2) == "ts")) {
-            accs_[i].type = ColumnType::DATETIME;
-        } else {
-            accs_[i].type = ColumnType::UNKNOWN;
+        } else if (col_type == ColumnType::UNKNOWN) {
             unsupported_types_[i] = format_strings_[i];
         }
     }
@@ -361,6 +571,23 @@ void ArrowProfiler::consume_batch(uintptr_t schema_ptr, uintptr_t array_ptr) {
             continue;
         }
 
+        // Dictionary-encoded arrays (e.g. Pandas/Polars Categorical) store index format on
+        // child->format and dictionary payload on child->dictionary.
+        if (is_dictionary_[col]) {
+            consume_dict_col(
+                child,
+                child->dictionary,
+                get_num_format(fmt),
+                type,
+                dict_value_formats_[col],
+                validity_bitmap,
+                num_rows,
+                accs_[col],
+                hlls_[col]
+            );
+            continue;
+        }
+
         // We only parse types we care about natively, others become UNKNOWN/NULL equivalent.
         // FIX C-H5: Add explicit branches for int8/16/uint32/64 (c,C,s,S,I,L),
         // float16 (e), boolean (b), and datetime (t*).
@@ -421,14 +648,20 @@ void ArrowProfiler::consume_batch(uintptr_t schema_ptr, uintptr_t array_ptr) {
                 const int32_t* data = reinterpret_cast<const int32_t*>(buf1);
                 for (int64_t i = 0; i < num_rows; ++i) {
                     if (is_null(validity_bitmap, i + child->offset) || data == nullptr) accs_[col].update_null();
-                    else { double val = static_cast<double>(data[i + child->offset]); accs_[col].update(val); hlls_[col].add(val); }
+                    else {
+                        int64_t val = static_cast<int64_t>(data[i + child->offset]);
+                        if (accs_[col].update_int64_track(val)) hlls_[col].add(val);
+                    }
                 }
             } else {
                 // 64-bit physical width (tdm, ttu, ttn, ts...)
                 const int64_t* data = reinterpret_cast<const int64_t*>(buf1);
                 for (int64_t i = 0; i < num_rows; ++i) {
                     if (is_null(validity_bitmap, i + child->offset) || data == nullptr) accs_[col].update_null();
-                    else { double val = static_cast<double>(data[i + child->offset]); accs_[col].update(val); hlls_[col].add(val); }
+                    else {
+                        int64_t val = data[i + child->offset];
+                        if (accs_[col].update_int64_track(val)) hlls_[col].add(val);
+                    }
                 }
             }
         } else if (type == ColumnType::STRING && (fmt == "u" || fmt == "z")) {
@@ -463,6 +696,7 @@ void ArrowProfiler::consume_batch(uintptr_t schema_ptr, uintptr_t array_ptr) {
         std::vector<ActiveNumCol> active_cols;
         active_cols.reserve(ncols);
         for (size_t i = 0; i < ncols; ++i) {
+            if (is_dictionary_[i]) continue;
             if (accs_[i].type != ColumnType::INTEGER && accs_[i].type != ColumnType::FLOAT) continue;
             struct ArrowArray* child_i = array->children[i];
             if (child_i->null_count == num_rows) continue;
@@ -682,7 +916,9 @@ DatasetProfile ArrowProfiler::finalize() {
         }
         
         if (accs_[i].type == ColumnType::STRING || accs_[i].type == ColumnType::DATETIME) {
-            if (cp.valid_count > 0) {
+            // Only populate string-length stats when string lengths were actually measured;
+            // binary Arrow DATETIME tracks numeric timestamps and never touches min_str_len (INT64_MAX).
+            if (cp.valid_count > 0 && accs_[i].min_str_len != std::numeric_limits<int64_t>::max()) {
                 cp.min_str_len = accs_[i].min_str_len;
                 cp.max_str_len = accs_[i].max_str_len;
                 cp.mean_str_len = accs_[i].mean_str_len;
@@ -709,9 +945,8 @@ DatasetProfile ArrowProfiler::finalize() {
             cp.histogram_bins[0] = cp.valid_count;
         }
 
-        // ── Distinct string values / top_values ────────────────
-        if ((accs_[i].type == ColumnType::STRING || accs_[i].type == ColumnType::DATETIME)
-            && !accs_[i].distinct_overflowed) {
+        // ── Distinct string / datetime values / top_values ────────────────
+        if (accs_[i].type == ColumnType::STRING && !accs_[i].distinct_overflowed) {
             cp.unique_exact       = static_cast<int64_t>(accs_[i].distinct_values.size());
             cp.exact_unique_valid = true;
             cp.unique_approx      = cp.unique_exact;
@@ -719,6 +954,13 @@ DatasetProfile ArrowProfiler::finalize() {
                 ? 100.0 * static_cast<double>(cp.unique_exact) / cp.valid_count
                 : 0.0;
             cp.top_values = extract_top_strings(accs_[i].distinct_values, 100);
+        } else if (accs_[i].type == ColumnType::DATETIME && !accs_[i].exact_integer_overflowed) {
+            cp.unique_exact       = static_cast<int64_t>(accs_[i].exact_int_values.size());
+            cp.exact_unique_valid = true;
+            cp.unique_approx      = cp.unique_exact;
+            cp.unique_pct = (cp.valid_count > 0)
+                ? 100.0 * static_cast<double>(cp.unique_exact) / cp.valid_count
+                : 0.0;
         }
 
         // ── Exact numeric unique count ──────────────────────
