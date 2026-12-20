@@ -268,6 +268,11 @@ std::vector<ColumnAccumulator> CsvStreamReader::make_accumulators() const {
 //  read_chunk() — main dispatch
 // ─────────────────────────────────────────────────────────────────────────────
 ChunkResult CsvStreamReader::read_chunk(std::vector<ColumnAccumulator>& accs) {
+    return read_chunk(accs, nullptr);
+}
+
+ChunkResult CsvStreamReader::read_chunk(std::vector<ColumnAccumulator>& accs,
+                                        std::vector<HyperLogLog>*       hlls) {
     ChunkResult result;
 
     if (done_) {
@@ -347,7 +352,11 @@ ChunkResult CsvStreamReader::read_chunk(std::vector<ColumnAccumulator>& accs) {
                     accs[col].type  = col_types_[col];
                 }
 
-                update_accumulator_sv(accs[col], field, col_types_[col]);
+                update_accumulator_sv(
+                    accs[col],
+                    field,
+                    col_types_[col],
+                    (hlls && col < hlls->size()) ? &(*hlls)[col] : nullptr);
             }
 
             ++chunk_rows;
@@ -395,7 +404,11 @@ ChunkResult CsvStreamReader::read_chunk(std::vector<ColumnAccumulator>& accs) {
                     col_types_[col] = detect_type(field);
                     accs[col].type  = col_types_[col];
                 }
-                update_accumulator(accs[col], field, col_types_[col]);
+                update_accumulator(
+                    accs[col],
+                    field,
+                    col_types_[col],
+                    (hlls && col < hlls->size()) ? &(*hlls)[col] : nullptr);
             }
 
             ++chunk_rows;
@@ -694,7 +707,8 @@ bool CsvStreamReader::is_null_sv(std::string_view field) const noexcept {
 // ─────────────────────────────────────────────────────────────────────────────
 static inline void update_numeric_field(ColumnAccumulator& acc,
                                         std::string_view   field,
-                                        ColumnType         type) {
+                                        ColumnType         type,
+                                        HyperLogLog*       hll = nullptr) {
     if (type == ColumnType::INTEGER) {
         int64_t  val_i64     = 0;
         uint64_t val_u64     = 0;
@@ -702,8 +716,10 @@ static inline void update_numeric_field(ColumnAccumulator& acc,
         if (fast_atoi64(field.data(), field.size(), val_i64, val_u64, is_unsigned)) {
             if (is_unsigned) {
                 acc.update_uint64(val_u64);
+                if (hll) hll->add(static_cast<double>(val_u64));
             } else {
                 acc.update_int64(val_i64);
+                if (hll) hll->add(static_cast<double>(val_i64));
             }
         } else {
             acc.update_type_mismatch();
@@ -714,6 +730,7 @@ static inline void update_numeric_field(ColumnAccumulator& acc,
     double val = 0.0;
     if (fast_atod(field.data(), field.size(), val)) {
         acc.update(val);
+        if (hll) hll->add(val);
     } else {
         acc.update_type_mismatch();
     }
@@ -724,17 +741,23 @@ static inline void update_numeric_field(ColumnAccumulator& acc,
 // ─────────────────────────────────────────────────────────────────────────────
 void CsvStreamReader::update_accumulator_sv(ColumnAccumulator& acc,
                                              std::string_view   field,
-                                             ColumnType         type) {
+                                             ColumnType         type,
+                                             HyperLogLog*       hll) {
     switch (type) {
         case ColumnType::INTEGER:
         case ColumnType::FLOAT:
-            update_numeric_field(acc, field, type);
+            update_numeric_field(acc, field, type, hll);
             break;
         case ColumnType::BOOLEAN: {
             // FIX C-H12: Use strict case-insensitive parser to avoid
             // matching "track", "field", "from", etc.
             double bv = fast_parse_bool(field.data(), field.size());
-            if (bv >= 0.0) acc.update(bv); else acc.update_null();
+            if (bv >= 0.0) {
+                acc.update(bv);
+                if (hll) hll->add(bv);
+            } else {
+                acc.update_null();
+            }
             break;
         }
         case ColumnType::STRING:
@@ -744,6 +767,7 @@ void CsvStreamReader::update_accumulator_sv(ColumnAccumulator& acc,
             // update_string_sv is the zero-copy path — already exists in
             // column_accumulator.hpp (added in v1 but unused until now)
             acc.update_string_sv(field);
+            if (hll) hll->add(field);
             break;
         }
     }
@@ -871,21 +895,28 @@ ColumnType CsvStreamReader::detect_type(const std::string& s) {
 
 void CsvStreamReader::update_accumulator(ColumnAccumulator& acc,
                                           const std::string& field,
-                                          ColumnType         type) {
+                                          ColumnType         type,
+                                          HyperLogLog*       hll) {
     switch (type) {
         case ColumnType::INTEGER:
         case ColumnType::FLOAT:
-            update_numeric_field(acc, std::string_view(field), type);
+            update_numeric_field(acc, std::string_view(field), type, hll);
             break;
         case ColumnType::BOOLEAN: {
             // FIX C-H12: Use strict case-insensitive parser to avoid
             // matching "track", "field", "from", etc.
             double bv = fast_parse_bool(field.data(), field.size());
-            if (bv >= 0.0) acc.update(bv); else acc.update_null();
+            if (bv >= 0.0) {
+                acc.update(bv);
+                if (hll) hll->add(bv);
+            } else {
+                acc.update_null();
+            }
             break;
         }
         default: {
             acc.update_string(field);
+            if (hll) hll->add(field);
             break;
         }
     }

@@ -253,6 +253,12 @@ static std::vector<ColumnType> pre_pass_types(
     if (ncols == 0 || !file_data || file_size == 0) return global_types;
 
     size_t pos = 0;
+    if (file_size >= 3
+        && static_cast<unsigned char>(file_data[0]) == 0xEF
+        && static_cast<unsigned char>(file_data[1]) == 0xBB
+        && static_cast<unsigned char>(file_data[2]) == 0xBF) {
+        pos = 3;
+    }
     if (cfg.has_header) {
         while (pos < file_size && file_data[pos] != '\n') ++pos;
         if (pos < file_size) ++pos; // skip \n
@@ -617,15 +623,42 @@ DatasetProfile ProfileBuilder::build(bool is_sampled, int64_t sample_size, bool 
     if (!reader.open())
         throw std::runtime_error("[zedda] Cannot open: " + path_);
 
-    // Copy column names out so reader can be safely closed
+    // Copy column names and any UTF-16 decoded UTF-8 buffer out before closing.
     std::vector<std::string> col_names(reader.column_names());
     size_t ncols = col_names.size();
+    bool use_decoded_utf8 = reader.is_decoded_input();
+    std::string decoded_utf8;
+    if (use_decoded_utf8) {
+        decoded_utf8 = reader.take_decoded_data();
+    }
 
     // FIX C-H8: When has_header=false, CsvStreamReader returns empty
     // col_names. Synthesize "col_0", "col_1", ... so downstream code
     // (which assumes ncols > 0) doesn't fail. We need to peek at the
     // first row to count columns.
-    if (ncols == 0 && !config_.has_header) {
+    if (ncols == 0 && !config_.has_header && use_decoded_utf8 && !decoded_utf8.empty()) {
+        size_t nl = decoded_utf8.find('\n');
+        std::string_view first_line = (nl == std::string::npos)
+            ? std::string_view(decoded_utf8)
+            : std::string_view(decoded_utf8.data(), nl);
+        if (!first_line.empty() && first_line.back() == '\r') {
+            first_line.remove_suffix(1);
+        }
+        if (!first_line.empty()) {
+            std::vector<std::string_view> peek_fields;
+            parse_fields_sv(
+                first_line.data(),
+                first_line.size(),
+                config_.delimiter,
+                config_.quote_char,
+                config_.escape_char,
+                peek_fields
+            );
+            ncols = peek_fields.size();
+            for (size_t i = 0; i < ncols; ++i)
+                col_names.push_back("col_" + std::to_string(i));
+        }
+    } else if (ncols == 0 && !config_.has_header) {
         // Read first logical row directly via RAII UTF-8 safe binary open.
         ScopedFile peek(path_);
         if (peek) {
@@ -722,7 +755,9 @@ DatasetProfile ProfileBuilder::build(bool is_sampled, int64_t sample_size, bool 
 
     // ── Step 2: Get file size ─────────────────────────────────────
     zedda_off_t file_size = 0;
-    {
+    if (use_decoded_utf8) {
+        file_size = static_cast<zedda_off_t>(decoded_utf8.size());
+    } else {
         ScopedFile probe(path_);
         if (!probe) throw std::runtime_error("[zedda] Cannot probe file: " + path_);
         ZEDDA_FSEEK(probe, 0, SEEK_END);
@@ -743,13 +778,40 @@ DatasetProfile ProfileBuilder::build(bool is_sampled, int64_t sample_size, bool 
     std::vector<zedda_off_t> byte_starts;
     std::vector<zedda_off_t> byte_ends;
     
-    // Mmap the file once
     MmapFile mmap_file(path_);
-    if (!mmap_file.open()) {
-        throw std::runtime_error("ProfileBuilder::build: mmap failed to open file: " + path_);
+    const char* file_data = nullptr;
+    size_t actual_file_size = 0;
+    if (use_decoded_utf8) {
+        file_data = decoded_utf8.data();
+        actual_file_size = decoded_utf8.size();
+    } else if (mmap_file.open()) {
+        file_data = mmap_file.data();
+        actual_file_size = mmap_file.size();
+    } else {
+        // Fallback streaming path via CsvStreamReader (fgets/buffered) when mmap is unavailable.
+        CsvStreamReader fb_reader(path_, config_);
+        if (!fb_reader.open()) {
+            throw std::runtime_error("ProfileBuilder::build: failed to open file: " + path_);
+        }
+        std::vector<ColumnAccumulator> fb_accs(ncols);
+        for (size_t i = 0; i < ncols; ++i) {
+            fb_accs[i].name = col_names[i];
+            fb_accs[i].type = ColumnType::UNKNOWN;
+        }
+        std::vector<HyperLogLog> fb_hlls(ncols);
+        while (!fb_reader.done()) {
+            fb_reader.read_chunk(fb_accs, &fb_hlls);
+            if (is_sampled && sample_size > 0 && fb_reader.rows_read() >= sample_size) {
+                break;
+            }
+        }
+        int64_t fb_rows = fb_reader.rows_read();
+        fb_reader.close();
+        for (auto& acc : fb_accs) acc.finalize();
+        auto t1_fb = std::chrono::high_resolution_clock::now();
+        double fb_ms = std::chrono::duration<double, std::milli>(t1_fb - t0).count();
+        return assemble_base_profile(fb_accs, fb_hlls, fb_rows, fb_ms, is_sampled);
     }
-    const char* file_data = mmap_file.data();
-    size_t actual_file_size = mmap_file.size();
     bool has_embedded_newlines = false;
 
     if (num_threads > 1 && file_data != nullptr && actual_file_size > 0) {
@@ -998,30 +1060,8 @@ DatasetProfile ProfileBuilder::build(bool is_sampled, int64_t sample_size, bool 
     if (progress_cb_) progress_cb_(total_rows);
 
     // ── Step 8: Assemble DatasetProfile ──────────────────────────
-    DatasetProfile profile;
-    profile.file_path    = path_;
-    profile.num_rows     = total_rows;   // rows actually scanned
-    profile.num_cols     = static_cast<int64_t>(ncols);
-    profile.scan_time_ms = thread_ms + merge_ms;
-    profile.is_sampled   = is_sampled;
-
-    // file_name = last path component
-    size_t slash = path_.find_last_of("/\\");
-    profile.file_name = (slash == std::string::npos)
-                      ? path_ : path_.substr(slash + 1);
-
-    int64_t total_null_cells = 0;
-    for (size_t i = 0; i < ncols; ++i) {
-        auto cp = make_column_profile(final_accs[i], final_hlls[i], total_rows);
-        total_null_cells += cp.null_count;
-
-        if (cp.type_str == "int" || cp.type_str == "float" || cp.type_str == "bool")
-            ++profile.num_numeric;
-        else
-            ++profile.num_string;
-
-        profile.columns.push_back(std::move(cp));
-    }
+    DatasetProfile profile = assemble_base_profile(
+        final_accs, final_hlls, total_rows, thread_ms + merge_ms, is_sampled);
 
     // FIX PERF-1: Now that we know the actual column types (from finalized
     // accumulators), compute the real numeric column count and decide
@@ -1075,6 +1115,41 @@ DatasetProfile ProfileBuilder::build(bool is_sampled, int64_t sample_size, bool 
             [](const CorrelationResult& a, const CorrelationResult& b) {
                 return std::abs(a.r) > std::abs(b.r);
             });
+    }
+
+    return profile;
+}
+
+DatasetProfile ProfileBuilder::assemble_base_profile(
+    std::vector<ColumnAccumulator>& final_accs,
+    const std::vector<HyperLogLog>& final_hlls,
+    int64_t                         total_rows,
+    double                          scan_time_ms,
+    bool                            is_sampled)
+{
+    DatasetProfile profile;
+    const size_t ncols = final_accs.size();
+    profile.file_path    = path_;
+    profile.num_rows     = total_rows;
+    profile.num_cols     = static_cast<int64_t>(ncols);
+    profile.scan_time_ms = scan_time_ms;
+    profile.is_sampled   = is_sampled;
+
+    size_t slash = path_.find_last_of("/\\");
+    profile.file_name = (slash == std::string::npos)
+                      ? path_ : path_.substr(slash + 1);
+
+    int64_t total_null_cells = 0;
+    for (size_t i = 0; i < ncols; ++i) {
+        auto cp = make_column_profile(final_accs[i], final_hlls[i], total_rows);
+        total_null_cells += cp.null_count;
+
+        if (cp.type_str == "int" || cp.type_str == "float" || cp.type_str == "bool")
+            ++profile.num_numeric;
+        else
+            ++profile.num_string;
+
+        profile.columns.push_back(std::move(cp));
     }
 
     profile.total_cells      = total_rows * static_cast<int64_t>(ncols);
