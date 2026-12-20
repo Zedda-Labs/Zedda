@@ -175,7 +175,8 @@ def _correlation_alerts(p, console) -> None:
     arrow_bidir = _safe_symbol("↔", "<->")
     warn_icon = _safe_symbol("⚠", "[!]")
 
-    for cr in p.correlations:
+    sorted_corrs = sorted(p.correlations, key=lambda item: abs(item.r), reverse=True)
+    for cr in sorted_corrs:
         if abs(cr.r) >= 0.5:
             abs_r = abs(cr.r)
             if abs_r >= 0.9:

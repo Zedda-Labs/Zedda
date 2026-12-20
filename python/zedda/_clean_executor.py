@@ -365,7 +365,7 @@ def execute_cleaning_transaction(
         # Support all canonical data formats (.csv, .txt, .tsv, .parquet, .pq, .arrow, .ipc, .feather).
         from ._resolve import save_dataframe
 
-        save_dataframe(df, temp_file, ext_override=ext)
+        save_dataframe(df, temp_file, ext_override=ext, atomic=False)
         steps_taken.append("write_temp_output")
 
         # Step 2: post_write_validate
@@ -401,7 +401,9 @@ def execute_cleaning_transaction(
         steps_taken.append("atomic_replace")
 
         # Step 6: write_rollback_manifest
-        post_clean_hash = hashlib.sha256(target.read_bytes()).hexdigest()
+        from ._format import sha256_file
+
+        post_clean_hash = sha256_file(target)
 
         manifest_data = {
             "plan_id": plan.generated_from,

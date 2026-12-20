@@ -124,10 +124,16 @@ class CSVAdapter(InputAdapter):
             if self._requested_encoding not in (None, "auto"):
                 self._encoding = self._requested_encoding
 
-            # Sniff delimiter and quotechar
-            try:
-                with open(self.path, encoding=self._encoding) as ft:
-                    sample = ft.read(1024 * 10)
+            # Sniff delimiter and quotechar (with cp1252/latin-1 fallback on non-UTF-8 samples)
+            sniff_encodings = (
+                (self._encoding,)
+                if self._encoding != "utf-8"
+                else ("utf-8", "cp1252", "latin-1")
+            )
+            for trial_enc in sniff_encodings:
+                try:
+                    with open(self.path, encoding=trial_enc) as ft:
+                        sample = ft.read(1024 * 10)
                     sniffer = csv.Sniffer()
                     if sample:
                         dialect = sniffer.sniff(sample, delimiters=",\t;|:")
@@ -136,8 +142,11 @@ class CSVAdapter(InputAdapter):
                         if dialect.quotechar:
                             self._quotechar = dialect.quotechar
                         self._escapechar = dialect.escapechar or "\0"
-            except Exception:
-                pass  # fallback to defaults
+                    break
+                except UnicodeDecodeError:
+                    continue
+                except Exception:
+                    break  # fallback to defaults
 
             with self.__class__._dialect_lock:
                 self.__class__._dialect_cache[cache_key] = (
@@ -172,7 +181,11 @@ class CSVAdapter(InputAdapter):
                     open(temp_path, "w", encoding="utf-8", newline="") as output,
                     open(self.path, encoding=self._encoding, newline="") as source,
                 ):
-                    output.write(source.read())
+                    while True:
+                        chunk = source.read(262144)
+                        if not chunk:
+                            break
+                        output.write(chunk)
 
                 profile_path = temp_path
 

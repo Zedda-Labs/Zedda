@@ -54,6 +54,20 @@ def rich_escape(value: Any) -> str:
         return s.replace("[", "\\[")
 
 
+def sha256_file(path: str | Path, chunk_size: int = 1024 * 1024) -> str:
+    """Compute SHA-256 hex digest using bounded chunked streaming I/O."""
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def atomic_write_text(
     target_path: str | Path, content: str, encoding: str = "utf-8"
 ) -> Path:

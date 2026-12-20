@@ -116,15 +116,20 @@ def _detect_text_dialect(path_str: str, ext: str) -> tuple[str, str]:
         pass
 
     delim = "\t" if ext == ".tsv" else ","
-    try:
-        with open(path_str, encoding=enc) as ft:
-            sample = ft.read(1024 * 10)
-        if sample:
-            dialect = csv.Sniffer().sniff(sample, delimiters=",\t;|:")
-            if dialect.delimiter in (",", "\t", ";", "|", ":"):
-                delim = dialect.delimiter
-    except Exception:
-        pass
+    for trial_enc in (enc, "cp1252", "latin-1"):
+        try:
+            with open(path_str, encoding=trial_enc) as ft:
+                sample = ft.read(1024 * 10)
+            if sample:
+                dialect = csv.Sniffer().sniff(sample, delimiters=",\t;|:")
+                if dialect.delimiter in (",", "\t", ";", "|", ":"):
+                    delim = dialect.delimiter
+            enc = trial_enc
+            break
+        except UnicodeDecodeError:
+            continue
+        except Exception:
+            break
     return delim, enc
 
 
@@ -137,8 +142,17 @@ def load_dataframe(source: Any, columns: list[str] | None = None):
     import pandas as pd
 
     if hasattr(source, "to_pandas") and not isinstance(source, (str, Path)):
-        df = source.to_pandas()
-        return df[columns] if columns is not None else df
+        sliced = (
+            source.select(columns)
+            if (columns is not None and hasattr(source, "select"))
+            else source
+        )
+        df = sliced.to_pandas()
+        return (
+            df[columns]
+            if (columns is not None and not hasattr(source, "select"))
+            else df
+        )
     if hasattr(source, "copy") and not isinstance(source, (str, Path)):
         return source[columns].copy() if columns is not None else source.copy()
 
@@ -158,14 +172,14 @@ def load_dataframe(source: Any, columns: list[str] | None = None):
         try:
             with pa.OSFile(resolved_str, "rb") as f:
                 table = ipc.open_file(f).read_all()
-            if columns is not None:
-                table = table.select(columns)
-            return table.to_pandas()
         except Exception:
             import pyarrow.feather as feather
 
             table = feather.read_table(resolved_str, columns=columns)
             return table.to_pandas()
+        if columns is not None:
+            table = table.select(columns)
+        return table.to_pandas()
     if ext == ".feather":
         require_pyarrow()
         import pyarrow.feather as feather
@@ -176,41 +190,60 @@ def load_dataframe(source: Any, columns: list[str] | None = None):
 
 
 def save_dataframe(
-    df: Any, target: str | Path, *, ext_override: str | None = None
+    df: Any, target: str | Path, *, ext_override: str | None = None, atomic: bool = True
 ) -> None:
-    """Write a pandas DataFrame cleanly matching its target file format."""
-    path_str = str(target)
-    ext = (ext_override if ext_override is not None else Path(path_str).suffix).lower()
+    """Write a pandas DataFrame atomically (by default) matching its target file format."""
+    import uuid
 
-    if ext in (".csv", ".txt"):
-        df.to_csv(path_str, index=False)
-        return
-    if ext == ".tsv":
-        df.to_csv(path_str, sep="\t", index=False)
-        return
-    if ext in (".parquet", ".pq"):
-        require_pyarrow()
-        df.to_parquet(path_str, index=False)
-        return
-    if ext in (".arrow", ".ipc"):
-        require_pyarrow()
-        import pyarrow as pa
-        import pyarrow.ipc as ipc
+    target_path = Path(target)
+    ext = (ext_override if ext_override is not None else target_path.suffix).lower()
+    supported = (
+        ".csv",
+        ".txt",
+        ".tsv",
+        ".parquet",
+        ".pq",
+        ".arrow",
+        ".ipc",
+        ".feather",
+    )
+    if ext not in supported:
+        raise ZeddaError(f"Unsupported output format: '{ext}'")
 
-        table = pa.Table.from_pandas(df, preserve_index=False)
-        with (
-            pa.OSFile(path_str, "wb") as sink,
-            ipc.new_file(sink, table.schema) as writer,
-        ):
-            writer.write_table(table)
-        return
-    if ext == ".feather":
-        require_pyarrow()
-        import pyarrow as pa
-        import pyarrow.feather as feather
+    write_path = (
+        str(target_path.with_name(f".{target_path.name}.{uuid.uuid4().hex}.tmp"))
+        if atomic
+        else str(target_path)
+    )
+    try:
+        if ext in (".csv", ".txt"):
+            df.to_csv(write_path, index=False)
+        elif ext == ".tsv":
+            df.to_csv(write_path, sep="\t", index=False)
+        elif ext in (".parquet", ".pq"):
+            require_pyarrow()
+            df.to_parquet(write_path, index=False)
+        elif ext in (".arrow", ".ipc"):
+            require_pyarrow()
+            import pyarrow as pa
+            import pyarrow.ipc as ipc
 
-        table = pa.Table.from_pandas(df, preserve_index=False)
-        feather.write_feather(table, path_str)
-        return
+            table = pa.Table.from_pandas(df, preserve_index=False)
+            with (
+                pa.OSFile(write_path, "wb") as sink,
+                ipc.new_file(sink, table.schema) as writer,
+            ):
+                writer.write_table(table)
+        elif ext == ".feather":
+            require_pyarrow()
+            import pyarrow as pa
+            import pyarrow.feather as feather
 
-    raise ZeddaError(f"Unsupported output format: '{ext}'")
+            table = pa.Table.from_pandas(df, preserve_index=False)
+            feather.write_feather(table, write_path)
+
+        if atomic:
+            os.replace(write_path, str(target_path))
+    finally:
+        if atomic:
+            cleanup_temp(write_path)

@@ -884,9 +884,9 @@ def _clean_undo(path: Any, force: bool = False) -> None:
             stacklevel=2,
         )
     elif p.exists() and not force:
-        import hashlib
+        from ._format import sha256_file
 
-        current_hash = hashlib.sha256(p.read_bytes()).hexdigest()
+        current_hash = sha256_file(p)
         if current_hash != expected_hash:
             raise ZeddaError(
                 f"File '{p.name}' has been modified since it was cleaned!\n"

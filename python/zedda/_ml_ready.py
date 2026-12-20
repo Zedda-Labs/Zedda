@@ -22,6 +22,7 @@ from ._constants import (
     is_int_type,
     is_numeric_type,
     is_text_or_unknown_type,
+    normalize_col_type,
 )
 from ._warnings import is_outlier_column
 
@@ -293,7 +294,7 @@ def _looks_good_message(col) -> str:
         return f"{unique_approx} unique values, good categorical feature"
 
     if (
-        is_text_or_unknown_type(col.type_str)
+        normalize_col_type(col.type_str) == "str"
         and unique_approx is not None
         and unique_approx <= LOOKS_GOOD_MAX_UNIQUE_STR
     ):
