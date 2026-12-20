@@ -42,6 +42,22 @@ def compute_ml_readiness_score(p: Any, target: str | None = None) -> dict:
     drop_cols = []
     target_matched = False
 
+    if not getattr(p, "columns", None):
+        return {
+            "score": 0,
+            "issues": [
+                {
+                    "column": "<dataset>",
+                    "severity": "critical",
+                    "message": "Dataset has 0 columns — cannot train ML model",
+                    "fix_code": "",
+                    "is_good": False,
+                }
+            ],
+            "drop_cols": [],
+            "recommended_feature_count": 0,
+        }
+
     for col in p.columns:
         if target and col.name == target:
             target_matched = True
@@ -94,8 +110,16 @@ def compute_ml_readiness_score(p: Any, target: str | None = None) -> dict:
             score -= 15
             continue
 
+        total_c = getattr(col, "total_count", None)
+        enough_rows_for_id = total_c is None or total_c == 0 or total_c > 10
+
         # ID-like integer column = warning (drop)
-        if col.type_str == "int" and col.unique_pct > 95:
+        if (
+            enough_rows_for_id
+            and col.type_str == "int"
+            and (col.unique_pct or 0.0) > 95
+            and not is_outlier_column(col)
+        ):
             issues.append(
                 {
                     "column": col.name,
@@ -110,7 +134,7 @@ def compute_ml_readiness_score(p: Any, target: str | None = None) -> dict:
             continue
 
         # ID-like string = warning (drop)
-        if col.type_str in ("str", "unknown") and col.unique_pct > 80:
+        if enough_rows_for_id and col.type_str in ("str", "unknown") and (col.unique_pct or 0.0) > 80:
             issues.append(
                 {
                     "column": col.name,
@@ -176,11 +200,14 @@ def compute_ml_readiness_score(p: Any, target: str | None = None) -> dict:
 
         # Outlier = info (clip)
         if is_outlier_column(col):
+            mult_label = (
+                4 if (col.unique_approx is not None and col.unique_approx <= 10) else 10
+            )
             issues.append(
                 {
                     "column": col.name,
                     "severity": "info",
-                    "message": f"Extreme outliers (max {col.val_max:.1f} > 10x mean)",
+                    "message": f"Extreme outliers (max {col.val_max:.1f} > {mult_label}x mean)",
                     "fix_code": (
                         f"upper = df[{col.name!r}].quantile(0.99); "
                         f"df[{col.name!r}] = df[{col.name!r}].clip(upper=upper)"
@@ -203,6 +230,18 @@ def compute_ml_readiness_score(p: Any, target: str | None = None) -> dict:
                 "good_message": msg,
             }
         )
+
+    if target and not target_matched:
+        issues.append(
+            {
+                "column": target,
+                "severity": "critical",
+                "message": f"Target column '{target}' not found in dataset",
+                "fix_code": "",
+                "is_good": False,
+            }
+        )
+        score -= 30
 
     score = max(0, min(100, score))
     feature_total = p.num_cols - (1 if target_matched else 0)
@@ -454,7 +493,8 @@ def ml_ready(
             )
             keep_cols.append(col.name)
         else:
-            issue = issues_found[0]
+            drop_issue = next((i for i in issues_found if i.get("action") == "drop"), None)
+            issue = drop_issue or issues_found[0]
             action = get_fix_action(col, issue)
             if action["action_type"] == "drop":
                 table_verdict.add_row(
@@ -465,18 +505,21 @@ def ml_ready(
                 )
                 drop_cols.append(col.name)
             else:
-                act_desc = (
-                    "Impute median"
-                    if "impute" in action["action_type"]
-                    or "missing" in issue.get("message", "").lower()
-                    else (
-                        "One-hot encode"
-                        if "encode" in action["action_type"]
-                        or "string" in issue.get("message", "").lower()
-                        or "cardinality" in issue.get("message", "").lower()
-                        else "Fix issue"
+                atype = action["action_type"]
+                if atype == "impute":
+                    act_desc = (
+                        "Impute median"
+                        if col.type_str in ("int", "float")
+                        else "Impute mode"
                     )
-                )
+                elif atype == "encode":
+                    act_desc = "Label encode"
+                elif atype == "clip":
+                    act_desc = "Clip p99"
+                elif atype == "drop_invalid":
+                    act_desc = "Coerce invalid"
+                else:
+                    act_desc = "Fix issue"
                 table_verdict.add_row(
                     rich_escape(col.name),
                     "[bold yellow]KEEP after fix[/bold yellow]",
