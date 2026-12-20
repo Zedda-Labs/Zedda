@@ -32,6 +32,9 @@
 #include "zedda/simd_scanner.hpp"
 
 // ── Portable 64-bit file seeking ─────────────────────────────────
+#ifdef _MSC_VER
+#  include <intrin.h>
+#endif
 #ifdef _WIN32
 #  include <io.h>
 #  define ZEDDA_FSEEK  _fseeki64
@@ -382,15 +385,34 @@ static std::vector<ColumnType> pre_pass_types(
     return global_types;
 }
 
+static inline size_t zedda_ctz64(uint64_t x) noexcept {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    unsigned long bit = 0;
+    _BitScanForward64(&bit, x);
+    return static_cast<size_t>(bit);
+#elif defined(__GNUC__) || defined(__clang__)
+    return static_cast<size_t>(__builtin_ctzll(x));
+#else
+    size_t r = 0;
+    while ((x & 1ULL) == 0) {
+        x >>= 1;
+        ++r;
+    }
+    return r;
+#endif
+}
+
 static void do_thread_work(
     const char*                     file_data,
     size_t                          file_size,
     zedda_off_t                     byte_start,
     zedda_off_t                     byte_end,
     bool                            has_embedded_newlines,
+    bool                            check_quoted_newlines,
     bool                            skip_header,
     const std::vector<std::string>& col_names,
     const std::vector<ColumnType>&  global_types,
+    const std::vector<size_t>&      corr_cols,
     StreamReaderConfig              cfg,
     ThreadResult&                   result,
     int64_t                         max_rows,
@@ -400,13 +422,20 @@ static void do_thread_work(
     result.accs.resize(ncols);
     result.hlls.resize(ncols);
 
-    if (!skip_correlation) {
-        result.pair_accs.resize(pair_count(ncols));
-        for (size_t i = 0; i < ncols; ++i) {
-            for (size_t j = i + 1; j < ncols; ++j) {
-                result.pair_accs[pair_idx(i, j, ncols)].col_i = static_cast<int>(i);
-                result.pair_accs[pair_idx(i, j, ncols)].col_j = static_cast<int>(j);
+    const size_t corr_k = skip_correlation ? 0 : corr_cols.size();
+    std::vector<int> col_to_corr;
+    if (corr_k >= 2) {
+        result.pair_accs.resize(pair_count(corr_k));
+        for (size_t a = 0; a < corr_k; ++a) {
+            for (size_t b = a + 1; b < corr_k; ++b) {
+                auto& pa = result.pair_accs[pair_idx(a, b, corr_k)];
+                pa.col_i = static_cast<int>(corr_cols[a]);
+                pa.col_j = static_cast<int>(corr_cols[b]);
             }
+        }
+        col_to_corr.assign(ncols, -1);
+        for (size_t a = 0; a < corr_k; ++a) {
+            col_to_corr[corr_cols[a]] = static_cast<int>(a);
         }
     }
     for (size_t i = 0; i < ncols; ++i) {
@@ -452,12 +481,43 @@ static void do_thread_work(
     std::string arena;
     arena.reserve(4096);
 
-    std::vector<double> row_nums;
-    std::vector<bool>   row_nulls;
-    if (!skip_correlation) {
-        row_nums.resize(ncols, 0.0);
-        row_nulls.resize(ncols, true);
+    static constexpr size_t CORR_BLOCK = 64;
+    std::vector<double>   corr_blk;
+    std::vector<uint64_t> corr_masks;
+    size_t                corr_blk_r = 0;
+    const bool            track_corr = (corr_k >= 2);
+    if (track_corr) {
+        corr_blk.resize(corr_k * CORR_BLOCK, 0.0);
+        corr_masks.assign(corr_k, 0ULL);
     }
+    auto flush_corr_block = [&]() {
+        if (!track_corr || corr_blk_r == 0) return;
+        const uint64_t full_mask = (corr_blk_r == CORR_BLOCK)
+            ? ~0ULL
+            : ((1ULL << corr_blk_r) - 1ULL);
+        for (size_t a = 0; a < corr_k; ++a) {
+            const uint64_t ma = corr_masks[a];
+            if (ma == 0) continue;
+            const double* col_a = &corr_blk[a * CORR_BLOCK];
+            for (size_t b = a + 1; b < corr_k; ++b) {
+                uint64_t m = ma & corr_masks[b];
+                if (m == 0) continue;
+                auto& pa = result.pair_accs[pair_idx(a, b, corr_k)];
+                const double* col_b = &corr_blk[b * CORR_BLOCK];
+                if (m == full_mask) {
+                    pa.update_block_clean(col_a, col_b, corr_blk_r);
+                } else {
+                    while (m != 0) {
+                        const size_t r = zedda_ctz64(m);
+                        pa.update(col_a[r], col_b[r]);
+                        m &= (m - 1);
+                    }
+                }
+            }
+        }
+        corr_blk_r = 0;
+        std::fill(corr_masks.begin(), corr_masks.end(), 0ULL);
+    };
 
     while (pos < static_cast<size_t>(byte_end) && pos < file_size) {
         const char* line_start = file_data + pos;
@@ -472,21 +532,23 @@ static void do_thread_work(
             pos = file_size;
         }
 
-        size_t scan_len = (len > 0 && line_start[len - 1] == '\r') ? (len - 1) : len;
-        bool in_q = csv_scan_quote_state(
-            line_start, scan_len, cfg.delimiter, cfg.quote_char, cfg.escape_char, false, true);
-        while (in_q && pos < file_size) {
-            const char* next_start = file_data + pos;
-            const char* next_nl = static_cast<const char*>(std::memchr(next_start, '\n', file_size - pos));
-            size_t next_raw_len = next_nl ? static_cast<size_t>(next_nl - next_start) : (file_size - pos);
-            pos = next_nl ? static_cast<size_t>(next_nl - file_data) + 1 : file_size;
-            size_t next_scan_len = (next_raw_len > 0 && next_start[next_raw_len - 1] == '\r')
-                ? (next_raw_len - 1)
-                : next_raw_len;
-            in_q = csv_scan_quote_state(
-                next_start, next_scan_len, cfg.delimiter, cfg.quote_char, cfg.escape_char, true, false);
-            len = static_cast<size_t>((next_start + next_raw_len) - line_start);
-            if (len > 64ULL * 1024 * 1024) break;
+        if (check_quoted_newlines) {
+            size_t scan_len = (len > 0 && line_start[len - 1] == '\r') ? (len - 1) : len;
+            bool in_q = csv_scan_quote_state(
+                line_start, scan_len, cfg.delimiter, cfg.quote_char, cfg.escape_char, false, true);
+            while (in_q && pos < file_size) {
+                const char* next_start = file_data + pos;
+                const char* next_nl = static_cast<const char*>(std::memchr(next_start, '\n', file_size - pos));
+                size_t next_raw_len = next_nl ? static_cast<size_t>(next_nl - next_start) : (file_size - pos);
+                pos = next_nl ? static_cast<size_t>(next_nl - file_data) + 1 : file_size;
+                size_t next_scan_len = (next_raw_len > 0 && next_start[next_raw_len - 1] == '\r')
+                    ? (next_raw_len - 1)
+                    : next_raw_len;
+                in_q = csv_scan_quote_state(
+                    next_start, next_scan_len, cfg.delimiter, cfg.quote_char, cfg.escape_char, true, false);
+                len = static_cast<size_t>((next_start + next_raw_len) - line_start);
+                if (len > 64ULL * 1024 * 1024) break;
+            }
         }
 
         if (len > 0 && line_start[len - 1] == '\r') {
@@ -513,11 +575,6 @@ static void do_thread_work(
                 result.accs[col].update_parse_error();
             }
             continue;
-        }
-
-        if (!skip_correlation) {
-            std::fill(row_nums.begin(), row_nums.end(), 0.0);
-            std::fill(row_nulls.begin(), row_nulls.end(), true);
         }
 
         for (size_t col = 0; col < ncols; ++col) {
@@ -548,20 +605,28 @@ static void do_thread_work(
                 bool is_unsigned = false;
                 if (fast_atoi64(fs, fl, val_i64, val_u64, is_unsigned)) {
                     if (is_unsigned) {
-                        result.accs[col].update_uint64(val_u64);
                         double dval = static_cast<double>(val_u64);
-                        result.hlls[col].add(dval);
-                        if (!skip_correlation) {
-                            row_nums[col] = dval;
-                            row_nulls[col] = false;
+                        if (result.accs[col].update_uint64_track(val_u64)) {
+                            result.hlls[col].add(dval);
+                        }
+                        if (track_corr) {
+                            const int ck = col_to_corr[col];
+                            if (ck >= 0) {
+                                corr_blk[static_cast<size_t>(ck) * CORR_BLOCK + corr_blk_r] = dval;
+                                corr_masks[static_cast<size_t>(ck)] |= (1ULL << corr_blk_r);
+                            }
                         }
                     } else {
-                        result.accs[col].update_int64(val_i64);
                         double dval = static_cast<double>(val_i64);
-                        result.hlls[col].add(dval);
-                        if (!skip_correlation) {
-                            row_nums[col] = dval;
-                            row_nulls[col] = false;
+                        if (result.accs[col].update_int64_track(val_i64)) {
+                            result.hlls[col].add(dval);
+                        }
+                        if (track_corr) {
+                            const int ck = col_to_corr[col];
+                            if (ck >= 0) {
+                                corr_blk[static_cast<size_t>(ck) * CORR_BLOCK + corr_blk_r] = dval;
+                                corr_masks[static_cast<size_t>(ck)] |= (1ULL << corr_blk_r);
+                            }
                         }
                     }
                 } else {
@@ -570,11 +635,15 @@ static void do_thread_work(
             } else if (t == ColumnType::FLOAT) {
                 double val_d;
                 if (fast_atod(fs, fl, val_d)) {
-                    result.accs[col].update(val_d);
-                    result.hlls[col].add(val_d);
-                    if (!skip_correlation) {
-                        row_nums[col] = val_d;
-                        row_nulls[col] = false;
+                    if (result.accs[col].update_track(val_d)) {
+                        result.hlls[col].add(val_d);
+                    }
+                    if (track_corr) {
+                        const int ck = col_to_corr[col];
+                        if (ck >= 0) {
+                            corr_blk[static_cast<size_t>(ck) * CORR_BLOCK + corr_blk_r] = val_d;
+                            corr_masks[static_cast<size_t>(ck)] |= (1ULL << corr_blk_r);
+                        }
                     }
                 } else {
                     result.accs[col].update_type_mismatch();
@@ -582,29 +651,30 @@ static void do_thread_work(
             } else if (t == ColumnType::BOOLEAN) {
                 double bv = fast_parse_bool(fs, fl);
                 if (bv >= 0.0) {
-                    result.accs[col].update(bv);
-                    result.hlls[col].add(bv);
-                    if (!skip_correlation) {
-                        row_nums[col] = bv;
-                        row_nulls[col] = false;
+                    if (result.accs[col].update_track(bv)) {
+                        result.hlls[col].add(bv);
+                    }
+                    if (track_corr) {
+                        const int ck = col_to_corr[col];
+                        if (ck >= 0) {
+                            corr_blk[static_cast<size_t>(ck) * CORR_BLOCK + corr_blk_r] = bv;
+                            corr_masks[static_cast<size_t>(ck)] |= (1ULL << corr_blk_r);
+                        }
                     }
                 } else {
                     result.accs[col].update_type_mismatch();
                 }
             } else {
-                result.accs[col].update_string_sv(fv);
-                result.hlls[col].add(fv);
+                uint64_t h = HyperLogLog::hash_string(fv);
+                if (result.accs[col].update_string_sv_hashed(fv, h)) {
+                    result.hlls[col].add_hash(h);
+                }
             }
         }
 
-        if (!skip_correlation) {
-            for (size_t i = 0; i < ncols; ++i) {
-                if (row_nulls[i]) continue;
-                for (size_t j = i + 1; j < ncols; ++j) {
-                    if (!row_nulls[j]) {
-                        result.pair_accs[pair_idx(i, j, ncols)].update(row_nums[i], row_nums[j]);
-                    }
-                }
+        if (track_corr) {
+            if (++corr_blk_r == CORR_BLOCK) {
+                flush_corr_block();
             }
         }
 
@@ -613,6 +683,7 @@ static void do_thread_work(
         if (max_rows > 0 && result.rows_done >= max_rows) break;
     }
 
+    flush_corr_block();
     result.success = true;
 }
 
@@ -837,14 +908,55 @@ DatasetProfile ProfileBuilder::build(bool is_sampled, int64_t sample_size, bool 
         char delim_char = config_.delimiter;
         char quote_char = config_.quote_char;
         char escape_char = config_.escape_char;
+        zedda_off_t fsize = static_cast<zedda_off_t>(actual_file_size);
         zedda_off_t pos = 0;
 
-        while (pos < static_cast<zedda_off_t>(actual_file_size)) {
-            char ch = file_data[pos];
-            if (in_quotes) {
+        while (pos < fsize) {
+            if (!in_quotes) {
+                const void* qp = std::memchr(
+                    file_data + pos,
+                    static_cast<unsigned char>(quote_char),
+                    static_cast<size_t>(fsize - pos)
+                );
+                zedda_off_t limit = qp
+                    ? static_cast<zedda_off_t>(static_cast<const char*>(qp) - file_data)
+                    : fsize;
+                while (current_chunk_end < limit
+                       && safe_boundaries.size() < static_cast<size_t>(num_threads)) {
+                    zedda_off_t search_from = (pos > current_chunk_end) ? pos : current_chunk_end;
+                    const void* nlp = std::memchr(
+                        file_data + search_from,
+                        static_cast<unsigned char>('\n'),
+                        static_cast<size_t>(limit - search_from)
+                    );
+                    if (!nlp) break;
+                    zedda_off_t nl_pos = static_cast<zedda_off_t>(static_cast<const char*>(nlp) - file_data);
+                    safe_boundaries.push_back(nl_pos + 1);
+                    current_chunk_end = (nl_pos + 1) + target_chunk;
+                }
+                if (!qp) {
+                    pos = fsize;
+                    break;
+                }
+                zedda_off_t back = limit;
+                while (back > pos && file_data[back - 1] == '\r') {
+                    --back;
+                }
+                if (back > pos) {
+                    char prev_ch = file_data[back - 1];
+                    at_field_start = (prev_ch == delim_char || prev_ch == '\n');
+                }
+                pos = limit;
+                if (at_field_start) {
+                    in_quotes = true;
+                    at_field_start = false;
+                }
+                ++pos;
+            } else {
+                char ch = file_data[pos];
                 if (escape_char != '\0' && ch == escape_char) {
                     ++pos;
-                    if (pos < static_cast<zedda_off_t>(actual_file_size)) {
+                    if (pos < fsize) {
                         if (file_data[pos] == '\n') {
                             has_embedded_newlines = true;
                             break;
@@ -854,7 +966,7 @@ DatasetProfile ProfileBuilder::build(bool is_sampled, int64_t sample_size, bool 
                     continue;
                 }
                 if (ch == quote_char) {
-                    if (pos + 1 < static_cast<zedda_off_t>(actual_file_size) && file_data[pos + 1] == quote_char) {
+                    if (pos + 1 < fsize && file_data[pos + 1] == quote_char) {
                         pos += 2;
                         continue;
                     }
@@ -867,23 +979,8 @@ DatasetProfile ProfileBuilder::build(bool is_sampled, int64_t sample_size, bool 
                     has_embedded_newlines = true;
                     break;
                 }
-            } else {
-                if (ch == delim_char) {
-                    at_field_start = true;
-                } else if (ch == quote_char && at_field_start) {
-                    in_quotes = true;
-                    at_field_start = false;
-                } else if (ch == '\n') {
-                    at_field_start = true;
-                    if (pos >= current_chunk_end && safe_boundaries.size() < (size_t)num_threads) {
-                        safe_boundaries.push_back(pos + 1);
-                        current_chunk_end = (pos + 1) + target_chunk;
-                    }
-                } else if (ch != '\r') {
-                    at_field_start = false;
-                }
+                ++pos;
             }
-            ++pos;
         }
         
         if (has_embedded_newlines) {
@@ -907,6 +1004,8 @@ DatasetProfile ProfileBuilder::build(bool is_sampled, int64_t sample_size, bool 
         byte_ends.assign(1, actual_file_size);
     }
 
+    bool check_quoted_newlines = (num_threads == 1);
+
     // ── Step 4.5: Global Type Pre-Pass ────────────────────────────
     std::vector<ColumnType> global_types = pre_pass_types(file_data, actual_file_size, config_, ncols);
 
@@ -925,14 +1024,27 @@ DatasetProfile ProfileBuilder::build(bool is_sampled, int64_t sample_size, bool 
         }
     }
 
+    std::vector<size_t> corr_cols;
+    if (!skip_correlation_upfront) {
+        for (size_t c = 0; c < ncols; ++c) {
+            ColumnType gt = (c < global_types.size()) ? global_types[c] : ColumnType::UNKNOWN;
+            if (gt == ColumnType::INTEGER || gt == ColumnType::FLOAT
+                || gt == ColumnType::BOOLEAN || gt == ColumnType::UNKNOWN) {
+                corr_cols.push_back(c);
+            }
+        }
+    }
+
     // ── Step 5: Launch worker threads using Thread Pool ──────────
     std::vector<ThreadResult> results(num_threads);
     
     // SEC-C05: Thread pool caching (BN-5). 
     // We use a thread_local pool to avoid reallocation overhead across multiple scan() calls,
     // while remaining thread-safe since multiple Python threads can call scan() concurrently.
-    thread_local BS::thread_pool pool(num_threads);
-    pool.reset(num_threads);
+    thread_local BS::thread_pool pool(static_cast<size_t>(num_threads));
+    if (pool.get_thread_count() != static_cast<size_t>(num_threads)) {
+        pool.reset(static_cast<size_t>(num_threads));
+    }
     
     std::vector<std::future<void>> futures;
     futures.reserve(num_threads);
@@ -948,16 +1060,18 @@ DatasetProfile ProfileBuilder::build(bool is_sampled, int64_t sample_size, bool 
         // FIX C-H8: Only thread 0 should skip the header, AND only when
         // config_.has_header is true. Previously has_header=false still
         // caused thread 0 to skip the first data row — silent data loss.
-        futures.push_back(pool.submit_task([this, t, file_data, actual_file_size, byte_start = byte_starts[t], byte_end = byte_ends[t], has_embedded_newlines, skip_header = (t == 0 && this->config_.has_header), &col_names, &global_types, &results, rows_per_thread = rows_for_thread, skip_correlation_upfront] {
+        futures.push_back(pool.submit_task([this, t, file_data, actual_file_size, byte_start = byte_starts[t], byte_end = byte_ends[t], has_embedded_newlines, check_quoted_newlines, skip_header = (t == 0 && this->config_.has_header), &col_names, &global_types, &corr_cols, &results, rows_per_thread = rows_for_thread, skip_correlation_upfront] {
             do_thread_work(
                 file_data,
                 actual_file_size,
                 byte_start,
                 byte_end,
                 has_embedded_newlines,
+                check_quoted_newlines,
                 skip_header,
                 col_names,
                 global_types,
+                corr_cols,
                 this->config_,
                 results[t],
                 rows_per_thread,
@@ -1031,26 +1145,12 @@ DatasetProfile ProfileBuilder::build(bool is_sampled, int64_t sample_size, bool 
 
     // Merge pair accumulators if correlation was active
     if (!skip_correlation_upfront && !results[0].pair_accs.empty()) {
-        size_t total_pairs = pair_count(ncols);
+        size_t total_pairs = final_pair_accs.size();
         for (int t = 1; t < num_threads; ++t) {
-            if (results[t].pair_accs.empty()) continue;
+            if (results[t].pair_accs.size() != total_pairs) continue;
             for (size_t c = 0; c < total_pairs; ++c) {
-                auto& A = final_pair_accs[c];
                 const auto& B = results[t].pair_accs[c];
-                if (B.n == 0) continue;
-                if (A.n == 0) { A = B; continue; }
-                int64_t n_A = A.n;
-                int64_t n_B = B.n;
-                double n_AB = static_cast<double>(n_A + n_B);
-                double dx = B.mean_x - A.mean_x;
-                double dy = B.mean_y - A.mean_y;
-                A.mean_x += dx * (static_cast<double>(n_B) / n_AB);
-                A.mean_y += dy * (static_cast<double>(n_B) / n_AB);
-                double factor = static_cast<double>(n_A) * static_cast<double>(n_B) / n_AB;
-                A.c_xx += B.c_xx + dx * dx * factor;
-                A.c_yy += B.c_yy + dy * dy * factor;
-                A.c_xy += B.c_xy + dx * dy * factor;
-                A.n = n_A + n_B;
+                final_pair_accs[c].merge_stats(B.n, B.mean_x, B.mean_y, B.c_xx, B.c_yy, B.c_xy);
             }
         }
     }
@@ -1096,13 +1196,15 @@ DatasetProfile ProfileBuilder::build(bool is_sampled, int64_t sample_size, bool 
 
     // Compute pearson correlations only if NOT skipped
     if (!skip_correlation_final && !final_pair_accs.empty()) {
-        for (size_t i = 0; i < ncols; ++i) {
+        const size_t corr_k = corr_cols.size();
+        for (size_t a = 0; a < corr_k; ++a) {
+            size_t i = corr_cols[a];
             if (profile.columns[i].type_str != "int" && profile.columns[i].type_str != "float") continue;
-            for (size_t j = i + 1; j < ncols; ++j) {
+            for (size_t b = a + 1; b < corr_k; ++b) {
+                size_t j = corr_cols[b];
                 if (profile.columns[j].type_str != "int" && profile.columns[j].type_str != "float") continue;
                 
-                // FIX C-M1: Use packed upper-triangle index.
-                auto& pa = final_pair_accs[pair_idx(i, j, ncols)];
+                auto& pa = final_pair_accs[pair_idx(a, b, corr_k)];
                 double r = pa.pearson_r();
                 // Correlation threshold 0.5 (Moderate Effect Size)
                 // Justification: In EDA, we want to surface potential relationships 
