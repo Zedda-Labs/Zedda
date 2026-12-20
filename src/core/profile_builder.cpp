@@ -1339,6 +1339,24 @@ static void escape_json_to(const std::string& s, std::string& out) {
     out.push_back('"');
 }
 
+static void append_json_double(std::string& out, double val, bool null_if_nonfinite = true) {
+    if (!std::isfinite(val)) {
+        out.append(null_if_nonfinite ? "null" : "0");
+        return;
+    }
+    if (val == 0.0) val = 0.0;  // avoid "-0"
+    char buf[64];
+    int len = std::snprintf(buf, sizeof(buf), "%.15g", val);
+    if (len <= 0 || static_cast<size_t>(len) >= sizeof(buf)) {
+        out.append("0");
+        return;
+    }
+    for (int i = 0; i < len; ++i) {
+        if (buf[i] == ',') buf[i] = '.';  // locale-safe decimal separator
+    }
+    out.append(buf, static_cast<size_t>(len));
+}
+
 std::string DatasetProfile::to_json(int /*indent*/) const {
     std::string out;
     out.reserve(4096 + columns.size() * 512);
@@ -1349,10 +1367,10 @@ std::string DatasetProfile::to_json(int /*indent*/) const {
     out.append("  \"num_cols\": ").append(std::to_string(num_cols)).append(",\n");
     out.append("  \"num_numeric\": ").append(std::to_string(num_numeric)).append(",\n");
     out.append("  \"num_string\": ").append(std::to_string(num_string)).append(",\n");
-    out.append("  \"overall_null_pct\": ").append(std::to_string(overall_null_pct)).append(",\n");
+    out.append("  \"overall_null_pct\": "); append_json_double(out, overall_null_pct, false); out.append(",\n");
     out.append("  \"total_null_cells\": ").append(std::to_string(total_null_cells)).append(",\n");
     out.append("  \"total_cells\": ").append(std::to_string(total_cells)).append(",\n");
-    out.append("  \"scan_time_ms\": ").append(std::to_string(scan_time_ms)).append(",\n");
+    out.append("  \"scan_time_ms\": "); append_json_double(out, scan_time_ms, false); out.append(",\n");
     out.append("  \"is_sampled\": ").append(is_sampled ? "true" : "false").append(",\n");
     out.append("  \"correlation_skipped\": ").append(correlation_skipped ? "true" : "false").append(",\n");
     out.append("  \"columns\": [\n");
@@ -1370,13 +1388,13 @@ std::string DatasetProfile::to_json(int /*indent*/) const {
         out.append("      \"invalid_count\": ").append(std::to_string(c.invalid_count)).append(",\n");
         out.append("      \"parse_error_count\": ").append(std::to_string(c.parse_error_count)).append(",\n");
         out.append("      \"type_mismatch_count\": ").append(std::to_string(c.type_mismatch_count)).append(",\n");
-        out.append("      \"null_pct\": ").append(std::to_string(c.null_pct)).append(",\n");
+        out.append("      \"null_pct\": "); append_json_double(out, c.null_pct, false); out.append(",\n");
         out.append("      \"unique_approx\": ").append(std::to_string(c.unique_approx)).append(",\n");
         out.append("      \"unique_exact\": ").append(std::to_string(c.unique_exact)).append(",\n");
-        out.append("      \"mean\": ").append((is_num && c.valid_count > 0 && std::isfinite(c.mean)) ? std::to_string(c.mean) : "null").append(",\n");
-        out.append("      \"std\": ").append((is_num && c.valid_count >= 2 && std::isfinite(c.stddev)) ? std::to_string(c.stddev) : "null").append(",\n");
-        out.append("      \"val_min\": ").append((is_num && c.valid_count > 0 && std::isfinite(c.val_min)) ? std::to_string(c.val_min) : "null").append(",\n");
-        out.append("      \"val_max\": ").append((is_num && c.valid_count > 0 && std::isfinite(c.val_max)) ? std::to_string(c.val_max) : "null").append(",\n");
+        out.append("      \"mean\": "); if (is_num && c.valid_count > 0) append_json_double(out, c.mean); else out.append("null"); out.append(",\n");
+        out.append("      \"std\": "); if (is_num && c.valid_count >= 2) append_json_double(out, c.stddev); else out.append("null"); out.append(",\n");
+        out.append("      \"val_min\": "); if (is_num && c.valid_count > 0) append_json_double(out, c.val_min); else out.append("null"); out.append(",\n");
+        out.append("      \"val_max\": "); if (is_num && c.valid_count > 0) append_json_double(out, c.val_max); else out.append("null"); out.append(",\n");
         out.append("      \"top_values\": [");
         for (size_t j = 0; j < c.top_values.size(); ++j) {
             if (j > 0) out.append(", ");
@@ -1400,7 +1418,7 @@ std::string DatasetProfile::to_json(int /*indent*/) const {
         out.append("    {");
         out.append("\"col_a\": "); escape_json_to(cr.col_a, out); out.append(", ");
         out.append("\"col_b\": "); escape_json_to(cr.col_b, out); out.append(", ");
-        out.append("\"r\": ").append(std::to_string(cr.r)).append(", ");
+        out.append("\"r\": "); append_json_double(out, cr.r); out.append(", ");
         out.append("\"direction\": "); escape_json_to(cr.direction, out); out.append(", ");
         out.append("\"strength\": "); escape_json_to(cr.strength, out);
         out.append("}");
