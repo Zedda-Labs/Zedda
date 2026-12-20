@@ -9,9 +9,10 @@ namespace zedda {
 
 namespace {
 
-inline bool arrow_is_null(const uint8_t* validity_bitmap, int64_t index) {
+inline bool arrow_is_null(const uint8_t* validity_bitmap, int64_t index) noexcept {
     if (!validity_bitmap) return false;
-    return (validity_bitmap[index / 8] & (1 << (index % 8))) == 0;
+    const uint64_t uidx = static_cast<uint64_t>(index);
+    return (validity_bitmap[uidx >> 3] & (1u << (uidx & 7u))) == 0;
 }
 
 double float16_to_double(uint16_t h) {
@@ -49,14 +50,30 @@ void consume_int_col(
     HyperLogLog& hll)
 {
     const IntT* data = reinterpret_cast<const IntT*>(buf1);
+    if (data == nullptr) {
+        for (int64_t i = 0; i < num_rows; ++i) acc.update_null();
+        return;
+    }
+    const IntT* base = data + child->offset;
+    if (!validity_bitmap) {
+        for (int64_t i = 0; i < num_rows; ++i) {
+            int64_t v = static_cast<int64_t>(base[i]);
+            if (acc.update_int64_track(v)) {
+                hll.add(static_cast<double>(v));
+            }
+        }
+        return;
+    }
+    const int64_t off = child->offset;
     for (int64_t i = 0; i < num_rows; ++i) {
-        int64_t idx = i + child->offset;
-        if (arrow_is_null(validity_bitmap, idx) || data == nullptr) {
+        int64_t idx = i + off;
+        if (arrow_is_null(validity_bitmap, idx)) {
             acc.update_null();
         } else {
             int64_t v = static_cast<int64_t>(data[idx]);
-            acc.update_int64(v);
-            hll.add(static_cast<double>(v));
+            if (acc.update_int64_track(v)) {
+                hll.add(static_cast<double>(v));
+            }
         }
     }
 }
@@ -73,23 +90,85 @@ void consume_varlen_col(
         ? reinterpret_cast<const OffsetT*>(child->buffers[1]) : nullptr;
     const char* str_data = (child->n_buffers > 2 && child->buffers[2])
         ? reinterpret_cast<const char*>(child->buffers[2]) : nullptr;
+    if (offsets == nullptr) {
+        for (int64_t i = 0; i < num_rows; ++i) acc.update_null();
+        return;
+    }
+    static const uint64_t kEmptyStrHash = HyperLogLog::hash_string(std::string_view(""));
+    const int64_t off = child->offset;
 
-    for (int64_t i = 0; i < num_rows; ++i) {
-        int64_t adj_i = i + child->offset;
-        if (arrow_is_null(validity_bitmap, adj_i) || offsets == nullptr) {
-            acc.update_null();
-        } else {
-            OffsetT start = offsets[adj_i];
-            OffsetT end   = offsets[adj_i + 1];
-            OffsetT len   = end - start;
+    if (!validity_bitmap) {
+        for (int64_t i = 0; i < num_rows; ++i) {
+            const int64_t adj_i = i + off;
+            const OffsetT start = offsets[adj_i];
+            const OffsetT len   = offsets[adj_i + 1] - start;
             if (str_data != nullptr && len > 0) {
                 std::string_view sv(str_data + start, static_cast<size_t>(len));
-                acc.update_string_sv(sv);
-                hll.add(sv);
+                const uint64_t h = HyperLogLog::hash_string(sv);
+                if (acc.update_string_sv_hashed(sv, h)) {
+                    hll.add_hash(h);
+                }
             } else {
-                acc.update_string_sv("");
-                hll.add(std::string_view(""));
+                if (acc.update_string_sv_hashed(std::string_view(""), kEmptyStrHash)) {
+                    hll.add_hash(kEmptyStrHash);
+                }
             }
+        }
+        return;
+    }
+
+    for (int64_t i = 0; i < num_rows; ++i) {
+        const int64_t adj_i = i + off;
+        if (arrow_is_null(validity_bitmap, adj_i)) {
+            acc.update_null();
+        } else {
+            const OffsetT start = offsets[adj_i];
+            const OffsetT len   = offsets[adj_i + 1] - start;
+            if (str_data != nullptr && len > 0) {
+                std::string_view sv(str_data + start, static_cast<size_t>(len));
+                const uint64_t h = HyperLogLog::hash_string(sv);
+                if (acc.update_string_sv_hashed(sv, h)) {
+                    hll.add_hash(h);
+                }
+            } else {
+                if (acc.update_string_sv_hashed(std::string_view(""), kEmptyStrHash)) {
+                    hll.add_hash(kEmptyStrHash);
+                }
+            }
+        }
+    }
+}
+
+template <typename FloatT>
+void consume_float_col(
+    struct ArrowArray* child,
+    const uint8_t* validity_bitmap,
+    int64_t num_rows,
+    const void* buf1,
+    ColumnAccumulator& acc,
+    HyperLogLog& hll)
+{
+    const FloatT* data = reinterpret_cast<const FloatT*>(buf1);
+    if (data == nullptr) {
+        for (int64_t i = 0; i < num_rows; ++i) acc.update_null();
+        return;
+    }
+    const FloatT* base = data + child->offset;
+    if (!validity_bitmap) {
+        for (int64_t i = 0; i < num_rows; ++i) {
+            double val = static_cast<double>(base[i]);
+            if (acc.update_track(val)) hll.add(val);
+        }
+        return;
+    }
+    const int64_t off = child->offset;
+    for (int64_t i = 0; i < num_rows; ++i) {
+        int64_t idx = i + off;
+        if (arrow_is_null(validity_bitmap, idx)) {
+            acc.update_null();
+        } else {
+            double val = static_cast<double>(data[idx]);
+            if (acc.update_track(val)) hll.add(val);
         }
     }
 }
@@ -299,7 +378,9 @@ void ArrowProfiler::consume_batch(uintptr_t schema_ptr, uintptr_t array_ptr) {
                 for (int64_t i = 0; i < num_rows; ++i) {
                     int64_t idx = i + child->offset;
                     if (is_null(validity_bitmap, idx) || data == nullptr) accs_[col].update_null();
-                    else { accs_[col].update_uint64(data[idx]); hlls_[col].add(static_cast<double>(data[idx])); }
+                    else if (accs_[col].update_uint64_track(data[idx])) {
+                        hlls_[col].add(static_cast<double>(data[idx]));
+                    }
                 }
             } else {
                 for (int64_t i = 0; i < num_rows; ++i) accs_[col].update_null();
@@ -307,25 +388,16 @@ void ArrowProfiler::consume_batch(uintptr_t schema_ptr, uintptr_t array_ptr) {
         } else if (type == ColumnType::FLOAT) {
             const void* buf1 = (child->buffers && child->n_buffers > 1) ? child->buffers[1] : nullptr;
             if (fmt == "f") { // float32
-                const float* data = reinterpret_cast<const float*>(buf1);
-                for (int64_t i = 0; i < num_rows; ++i) {
-                    if (is_null(validity_bitmap, i + child->offset) || data == nullptr) accs_[col].update_null();
-                    else { double val = static_cast<double>(data[i + child->offset]); accs_[col].update(val); hlls_[col].add(val); }
-                }
+                consume_float_col<float>(child, validity_bitmap, num_rows, buf1, accs_[col], hlls_[col]);
             } else if (fmt == "g") { // float64
-                const double* data = reinterpret_cast<const double*>(buf1);
-                for (int64_t i = 0; i < num_rows; ++i) {
-                    if (is_null(validity_bitmap, i + child->offset) || data == nullptr) accs_[col].update_null();
-                    else { double val = data[i + child->offset]; accs_[col].update(val); hlls_[col].add(val); }
-                }
+                consume_float_col<double>(child, validity_bitmap, num_rows, buf1, accs_[col], hlls_[col]);
             } else if (fmt == "e") { // float16
                 const uint16_t* data = reinterpret_cast<const uint16_t*>(buf1);
                 for (int64_t i = 0; i < num_rows; ++i) {
                     if (is_null(validity_bitmap, i + child->offset) || data == nullptr) accs_[col].update_null();
                     else {
                         double val = float16_to_double(data[i + child->offset]);
-                        accs_[col].update(val);
-                        hlls_[col].add(val);
+                        if (accs_[col].update_track(val)) hlls_[col].add(val);
                     }
                 }
             } else {
@@ -337,10 +409,9 @@ void ArrowProfiler::consume_batch(uintptr_t schema_ptr, uintptr_t array_ptr) {
             for (int64_t i = 0; i < num_rows; ++i) {
                 if (is_null(validity_bitmap, i + child->offset) || data == nullptr) accs_[col].update_null();
                 else {
-                    int64_t bit_i = i + child->offset;
-                    double val = (data[bit_i / 8] & (1 << (bit_i % 8))) ? 1.0 : 0.0;
-                    accs_[col].update(val);
-                    hlls_[col].add(val);
+                    uint64_t bit_i = static_cast<uint64_t>(i + child->offset);
+                    double val = (data[bit_i >> 3] & (1u << (bit_i & 7u))) ? 1.0 : 0.0;
+                    if (accs_[col].update_track(val)) hlls_[col].add(val);
                 }
             }
         } else if (type == ColumnType::DATETIME) {
@@ -380,43 +451,168 @@ void ArrowProfiler::consume_batch(uintptr_t schema_ptr, uintptr_t array_ptr) {
     }
 
     // ── Update Pair Accumulators for Correlation (SEC-C01: skip if wide) ──
-    if (!skip_correlation_) {
-    size_t ncols = accs_.size();
-    for (size_t i = 0; i < ncols; ++i) {
-        if (accs_[i].type != ColumnType::INTEGER && accs_[i].type != ColumnType::FLOAT) continue;
-        struct ArrowArray* child_i = array->children[i];
-        if (child_i->null_count == num_rows) continue;
-        ArrowNumFormat nf_i = get_num_format(format_strings_[i]);
-        if (nf_i == ArrowNumFormat::NONE || !child_i->buffers || child_i->n_buffers < 2 || !child_i->buffers[1]) continue;
+    if (!skip_correlation_ && num_rows > 0) {
+        struct ActiveNumCol {
+            size_t         col_idx;
+            ArrowNumFormat nf;
+            const uint8_t* valid;
+            const void*    raw;
+            int64_t        offset;
+        };
+        const size_t ncols = accs_.size();
+        std::vector<ActiveNumCol> active_cols;
+        active_cols.reserve(ncols);
+        for (size_t i = 0; i < ncols; ++i) {
+            if (accs_[i].type != ColumnType::INTEGER && accs_[i].type != ColumnType::FLOAT) continue;
+            struct ArrowArray* child_i = array->children[i];
+            if (child_i->null_count == num_rows) continue;
+            ArrowNumFormat nf_i = get_num_format(format_strings_[i]);
+            if (nf_i == ArrowNumFormat::NONE || !child_i->buffers || child_i->n_buffers < 2 || !child_i->buffers[1]) continue;
+            const uint8_t* val_i = (child_i->n_buffers > 0 && child_i->buffers[0])
+                ? reinterpret_cast<const uint8_t*>(child_i->buffers[0]) : nullptr;
+            active_cols.push_back({i, nf_i, val_i, child_i->buffers[1], child_i->offset});
+        }
 
-        const uint8_t* val_i = (child_i->n_buffers > 0 && child_i->buffers[0]) ? reinterpret_cast<const uint8_t*>(child_i->buffers[0]) : nullptr;
-        const void* raw_i = child_i->buffers[1];
+        const size_t k = active_cols.size();
+        if (k >= 2) {
+            static constexpr int64_t CORR_SLICE = 256;
+            const size_t slice_stride = static_cast<size_t>(std::min(num_rows, CORR_SLICE));
+            std::vector<double> slice_vals(k * slice_stride);
+            std::vector<uint8_t> slice_ok(k * slice_stride);
+            std::vector<uint8_t> slice_has_bad(k);
 
-        for (size_t j = i + 1; j < ncols; ++j) {
-            if (accs_[j].type != ColumnType::INTEGER && accs_[j].type != ColumnType::FLOAT) continue;
-            struct ArrowArray* child_j = array->children[j];
-            if (child_j->null_count == num_rows) continue;
-            ArrowNumFormat nf_j = get_num_format(format_strings_[j]);
-            if (nf_j == ArrowNumFormat::NONE || !child_j->buffers || child_j->n_buffers < 2 || !child_j->buffers[1]) continue;
+            auto fill_typed_slice = [&](const ActiveNumCol& col, int64_t start, size_t n,
+                                        double* dst, uint8_t* ok) -> bool {
+                auto convert_int = [&](auto* typed_ptr) -> bool {
+                    const auto* src = typed_ptr + col.offset + start;
+                    if (!col.valid) {
+                        for (size_t r = 0; r < n; ++r) {
+                            dst[r] = static_cast<double>(src[r]);
+                        }
+                        return false;
+                    }
+                    bool bad = false;
+                    const int64_t base_idx = col.offset + start;
+                    for (size_t r = 0; r < n; ++r) {
+                        if (arrow_is_null(col.valid, base_idx + static_cast<int64_t>(r))) {
+                            ok[r] = 0;
+                            bad = true;
+                        } else {
+                            ok[r] = 1;
+                            dst[r] = static_cast<double>(src[r]);
+                        }
+                    }
+                    return bad;
+                };
+                auto convert_float = [&](auto* typed_ptr) -> bool {
+                    const auto* src = typed_ptr + col.offset + start;
+                    bool bad = false;
+                    if (!col.valid) {
+                        for (size_t r = 0; r < n; ++r) {
+                            double v = static_cast<double>(src[r]);
+                            dst[r] = v;
+                            if (std::isfinite(v)) {
+                                ok[r] = 1;
+                            } else {
+                                ok[r] = 0;
+                                bad = true;
+                            }
+                        }
+                        return bad;
+                    }
+                    const int64_t base_idx = col.offset + start;
+                    for (size_t r = 0; r < n; ++r) {
+                        if (arrow_is_null(col.valid, base_idx + static_cast<int64_t>(r))) {
+                            ok[r] = 0;
+                            bad = true;
+                        } else {
+                            double v = static_cast<double>(src[r]);
+                            dst[r] = v;
+                            if (std::isfinite(v)) {
+                                ok[r] = 1;
+                            } else {
+                                ok[r] = 0;
+                                bad = true;
+                            }
+                        }
+                    }
+                    return bad;
+                };
 
-            const uint8_t* val_j = (child_j->n_buffers > 0 && child_j->buffers[0]) ? reinterpret_cast<const uint8_t*>(child_j->buffers[0]) : nullptr;
-            const void* raw_j = child_j->buffers[1];
+                switch (col.nf) {
+                    case ArrowNumFormat::I8:  return convert_int(reinterpret_cast<const int8_t*>(col.raw));
+                    case ArrowNumFormat::U8:  return convert_int(reinterpret_cast<const uint8_t*>(col.raw));
+                    case ArrowNumFormat::I16: return convert_int(reinterpret_cast<const int16_t*>(col.raw));
+                    case ArrowNumFormat::U16: return convert_int(reinterpret_cast<const uint16_t*>(col.raw));
+                    case ArrowNumFormat::I32: return convert_int(reinterpret_cast<const int32_t*>(col.raw));
+                    case ArrowNumFormat::U32: return convert_int(reinterpret_cast<const uint32_t*>(col.raw));
+                    case ArrowNumFormat::I64: return convert_int(reinterpret_cast<const int64_t*>(col.raw));
+                    case ArrowNumFormat::U64: return convert_int(reinterpret_cast<const uint64_t*>(col.raw));
+                    case ArrowNumFormat::F32: return convert_float(reinterpret_cast<const float*>(col.raw));
+                    case ArrowNumFormat::F64: return convert_float(reinterpret_cast<const double*>(col.raw));
+                    case ArrowNumFormat::F16: {
+                        const auto* src = reinterpret_cast<const uint16_t*>(col.raw) + col.offset + start;
+                        const int64_t base_idx = col.offset + start;
+                        bool bad = false;
+                        for (size_t r = 0; r < n; ++r) {
+                            if (arrow_is_null(col.valid, base_idx + static_cast<int64_t>(r))) {
+                                ok[r] = 0;
+                                bad = true;
+                            } else {
+                                double v = float16_to_double(src[r]);
+                                dst[r] = v;
+                                if (std::isfinite(v)) {
+                                    ok[r] = 1;
+                                } else {
+                                    ok[r] = 0;
+                                    bad = true;
+                                }
+                            }
+                        }
+                        return bad;
+                    }
+                    case ArrowNumFormat::NONE: return true;
+                }
+                return true;
+            };
 
-            auto& pa = pair_accs_[pair_idx(i, j, ncols)];
-
-            for (int64_t row = 0; row < num_rows; ++row) {
-                int64_t idx_i = row + child_i->offset;
-                int64_t idx_j = row + child_j->offset;
-                if (is_null(val_i, idx_i) || is_null(val_j, idx_j)) continue;
-
-                double x = read_arrow_numeric(nf_i, raw_i, idx_i);
-                double y = read_arrow_numeric(nf_j, raw_j, idx_j);
-                if (std::isfinite(x) && std::isfinite(y)) {
-                    pa.update(x, y);
+            for (int64_t start = 0; start < num_rows; start += CORR_SLICE) {
+                const size_t n = static_cast<size_t>(std::min(CORR_SLICE, num_rows - start));
+                for (size_t a = 0; a < k; ++a) {
+                    slice_has_bad[a] = fill_typed_slice(
+                        active_cols[a], start, n,
+                        &slice_vals[a * slice_stride],
+                        &slice_ok[a * slice_stride]
+                    ) ? 1 : 0;
+                }
+                for (size_t a = 0; a < k; ++a) {
+                    const double* va = &slice_vals[a * slice_stride];
+                    const uint8_t* oka = &slice_ok[a * slice_stride];
+                    const bool bad_a = (slice_has_bad[a] != 0);
+                    for (size_t b = a + 1; b < k; ++b) {
+                        auto& pa = pair_accs_[pair_idx(active_cols[a].col_idx, active_cols[b].col_idx, ncols)];
+                        const double* vb = &slice_vals[b * slice_stride];
+                        if (!bad_a && !slice_has_bad[b]) {
+                            pa.update_block_clean(va, vb, n);
+                        } else if (!bad_a) {
+                            const uint8_t* okb = &slice_ok[b * slice_stride];
+                            for (size_t r = 0; r < n; ++r) {
+                                if (okb[r]) pa.update(va[r], vb[r]);
+                            }
+                        } else if (!slice_has_bad[b]) {
+                            for (size_t r = 0; r < n; ++r) {
+                                if (oka[r]) pa.update(va[r], vb[r]);
+                            }
+                        } else {
+                            const uint8_t* okb = &slice_ok[b * slice_stride];
+                            for (size_t r = 0; r < n; ++r) {
+                                if (oka[r] && okb[r]) pa.update(va[r], vb[r]);
+                            }
+                        }
+                    }
                 }
             }
         }
-    }
     } // end skip_correlation_ guard
 
     // NOTE: Do NOT call schema->release() or array->release() here.
@@ -516,18 +712,13 @@ DatasetProfile ArrowProfiler::finalize() {
         // ── Distinct string values / top_values ────────────────
         if ((accs_[i].type == ColumnType::STRING || accs_[i].type == ColumnType::DATETIME)
             && !accs_[i].distinct_overflowed) {
-            cp.top_values.assign(accs_[i].distinct_values.begin(), accs_[i].distinct_values.end());
-            std::sort(cp.top_values.begin(), cp.top_values.end());
-            cp.unique_exact       = static_cast<int64_t>(cp.top_values.size());
+            cp.unique_exact       = static_cast<int64_t>(accs_[i].distinct_values.size());
             cp.exact_unique_valid = true;
             cp.unique_approx      = cp.unique_exact;
             cp.unique_pct = (cp.valid_count > 0)
                 ? 100.0 * static_cast<double>(cp.unique_exact) / cp.valid_count
                 : 0.0;
-            
-            if (cp.top_values.size() > 100) {
-                cp.top_values.resize(100);
-            }
+            cp.top_values = extract_top_strings(accs_[i].distinct_values, 100);
         }
 
         // ── Exact numeric unique count ──────────────────────
@@ -540,16 +731,7 @@ DatasetProfile ArrowProfiler::finalize() {
                 cp.unique_pct = (cp.valid_count > 0)
                     ? 100.0 * static_cast<double>(cp.unique_exact) / cp.valid_count
                     : 0.0;
-                for (int64_t v : accs_[i].exact_int_values) {
-                    cp.top_values.push_back(std::to_string(v));
-                }
-                for (uint64_t v : accs_[i].exact_uint_values) {
-                    cp.top_values.push_back(std::to_string(v));
-                }
-                std::sort(cp.top_values.begin(), cp.top_values.end());
-                if (cp.top_values.size() > 100) {
-                    cp.top_values.resize(100);
-                }
+                cp.top_values = extract_top_integers(accs_[i].exact_int_values, accs_[i].exact_uint_values, 100);
             }
         } else if (accs_[i].type == ColumnType::FLOAT) {
             if (!accs_[i].exact_numeric_overflowed) {
@@ -559,13 +741,7 @@ DatasetProfile ArrowProfiler::finalize() {
                 cp.unique_pct = (cp.valid_count > 0)
                     ? 100.0 * static_cast<double>(cp.unique_exact) / cp.valid_count
                     : 0.0;
-                for (double v : accs_[i].exact_numeric_values) {
-                    cp.top_values.push_back(std::to_string(v));
-                }
-                std::sort(cp.top_values.begin(), cp.top_values.end());
-                if (cp.top_values.size() > 100) {
-                    cp.top_values.resize(100);
-                }
+                cp.top_values = extract_top_doubles(accs_[i].exact_numeric_values, 100);
             }
         }
         
