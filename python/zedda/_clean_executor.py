@@ -65,12 +65,20 @@ def apply_cleaning_fixes(
                         cleaned[col_name] = coerced
             elif change.operation == "impute":
                 col_data = cleaned[col_name]
-                if pd.api.types.is_numeric_dtype(col_data):
+                if pd.api.types.is_numeric_dtype(
+                    col_data
+                ) and not pd.api.types.is_bool_dtype(col_data):
                     fill_val = col_data.median()
                 else:
                     m = col_data.mode()
                     fill_val = m[0] if not m.empty else "Unknown"
                 if pd.notna(fill_val):
+                    if (
+                        pd.api.types.is_integer_dtype(col_data)
+                        and isinstance(fill_val, float)
+                        and not float(fill_val).is_integer()
+                    ):
+                        col_data = col_data.astype(float)
                     cleaned[col_name] = col_data.fillna(fill_val).infer_objects()
             elif change.operation == "encode":
                 cleaned[col_name] = pd.Categorical(cleaned[col_name]).codes
@@ -109,12 +117,18 @@ def apply_cleaning_fixes(
             continue
 
         # Moderate nulls -> impute
-        if null_count > 0 and col.null_pct > 1:
+        if null_count > 0 and col.null_pct > 5:
             if col.type_str in ("int", "float"):
                 coerced = pd.to_numeric(col_data, errors="coerce")
                 coerced_count = max(0, int(coerced.isnull().sum() - null_count))
                 fill_val = coerced.median()
                 if pd.notna(fill_val):
+                    if (
+                        pd.api.types.is_integer_dtype(coerced)
+                        and isinstance(fill_val, float)
+                        and not float(fill_val).is_integer()
+                    ):
+                        coerced = coerced.astype(float)
                     df[col_name] = coerced.fillna(fill_val).infer_objects()
                     audit_actions.append(
                         {
@@ -137,11 +151,14 @@ def apply_cleaning_fixes(
                     }
                 )
 
-        # ID-like integer -> drop
+        from ._warnings import is_outlier_column
+
+        # ID-like integer -> drop (exclude outlier columns matching warnings)
         if (
             col.type_str == "int"
             and col.unique_pct > 95
             and getattr(col, "total_count", 0) > 10
+            and not is_outlier_column(col)
         ):
             df = df.drop(columns=[col_name], errors="ignore")
             dropped_cols.append(col_name)

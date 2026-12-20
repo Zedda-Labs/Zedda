@@ -100,6 +100,34 @@ def cleanup_temp(path: str) -> None:
         pass
 
 
+def _detect_text_dialect(path_str: str, ext: str) -> tuple[str, str]:
+    """Detect BOM encoding and CSV/TSV delimiter matching CSVAdapter."""
+    import csv
+
+    enc = "utf-8"
+    try:
+        with open(path_str, "rb") as fb:
+            raw = fb.read(4)
+        if raw.startswith(b"\xef\xbb\xbf"):
+            enc = "utf-8-sig"
+        elif raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+            enc = "utf-16"
+    except OSError:
+        pass
+
+    delim = "\t" if ext == ".tsv" else ","
+    try:
+        with open(path_str, encoding=enc) as ft:
+            sample = ft.read(1024 * 10)
+        if sample:
+            dialect = csv.Sniffer().sniff(sample, delimiters=",\t;|:")
+            if dialect.delimiter in (",", "\t", ";", "|", ":"):
+                delim = dialect.delimiter
+    except Exception:
+        pass
+    return delim, enc
+
+
 def load_dataframe(source: Any, columns: list[str] | None = None):
     """Load a pandas DataFrame from a file path or pandas/polars DataFrame.
 
@@ -118,8 +146,8 @@ def load_dataframe(source: Any, columns: list[str] | None = None):
     ext = Path(resolved_str).suffix.lower()
 
     if ext in (".csv", ".txt", ".tsv"):
-        sep = "\t" if ext == ".tsv" else ","
-        return pd.read_csv(resolved_str, sep=sep, usecols=columns)
+        sep, enc = _detect_text_dialect(resolved_str, ext)
+        return pd.read_csv(resolved_str, sep=sep, encoding=enc, usecols=columns)
     if ext in (".parquet", ".pq"):
         return pd.read_parquet(resolved_str, columns=columns)
     if ext in (".arrow", ".ipc"):

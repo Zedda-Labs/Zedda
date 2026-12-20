@@ -54,8 +54,8 @@ def generate_plan(p: Any) -> CleaningPlan:
             )
             continue
 
-        # Moderate nulls -> impute
-        if null_pct > 1:
+        # Moderate nulls -> impute (aligned with collect_warnings / clean > 5%)
+        if null_pct > 5:
             method_desc = (
                 "median for numeric"
                 if type_str in ("int", "float")
@@ -65,16 +65,19 @@ def generate_plan(p: Any) -> CleaningPlan:
                 Change(
                     column=col_name,
                     operation="impute",
-                    rationale=f"Null rate: {null_pct:.1f}% > 1% ({method_desc})",
+                    rationale=f"Null rate: {null_pct:.1f}% > 5% ({method_desc})",
                     reversible=True,
                 )
             )
+
+        is_outlier = is_outlier_column(col)
 
         # ID-like integer -> drop
         if (
             type_str == "int"
             and unique_pct > 95
             and getattr(col, "total_count", 0) > 10
+            and not is_outlier
         ):
             changes.append(
                 Change(
@@ -87,7 +90,11 @@ def generate_plan(p: Any) -> CleaningPlan:
             continue
 
         # ID-like string -> drop (matches collect_warnings/clean)
-        if type_str in ("str", "unknown") and unique_pct > 80:
+        if (
+            type_str in ("str", "unknown")
+            and unique_pct > 80
+            and getattr(col, "total_count", 0) > 10
+        ):
             changes.append(
                 Change(
                     column=col_name,
@@ -115,7 +122,7 @@ def generate_plan(p: Any) -> CleaningPlan:
             continue
 
         # Constant column -> drop
-        if is_constant:
+        if is_constant and null_pct <= 50:
             changes.append(
                 Change(
                     column=col_name,
@@ -127,14 +134,15 @@ def generate_plan(p: Any) -> CleaningPlan:
             continue
 
         # Outlier -> clip
-        if is_outlier_column(col):
+        if is_outlier:
             val_max = getattr(col, "val_max", 0.0)
             mean_val = getattr(col, "mean", 0.0)
+            mult = 4 if (unique_approx is not None and unique_approx <= 10) else 10
             changes.append(
                 Change(
                     column=col_name,
                     operation="clip",
-                    rationale=f"Extreme outlier: max {val_max} > 10x mean {mean_val}",
+                    rationale=f"Extreme outlier: max {val_max} > {mult}x mean {mean_val}",
                     reversible=True,
                 )
             )
@@ -378,17 +386,23 @@ def clean(
             _console.print(
                 f"  [green]{check_sym}  No auto-fixable issues — data is already clean![/green]\n"
             )
+            if output is not None:
+                from ._resolve import load_dataframe, save_dataframe
+
+                clean_df = load_dataframe(path if is_in_memory else resolved_path)
+                save_dataframe(clean_df, output)
+                return clean_df if is_in_memory else None
             if is_in_memory:
                 from ._resolve import load_dataframe
 
-                return load_dataframe(resolved_path)
+                return load_dataframe(path)
             return None
 
         # ── Load the data ───────────────────────────────────────────
-        from ._resolve import load_dataframe
+        from ._resolve import _detect_text_dialect, load_dataframe
 
         ext = Path(str(resolved_path)).suffix.lower()
-        if not is_in_memory and ext == ".csv":
+        if not is_in_memory and ext in (".csv", ".tsv", ".txt"):
             # FIX X-02: Use C++ fast_is_null via bindings and skip_blank_lines=False
             # so whitespace-only rows are preserved and NA sets stay identical to scan().
             try:
@@ -396,21 +410,13 @@ def clean(
             except (ImportError, AttributeError):
                 _NULL_TOKENS = {
                     "",
+                    "?",
                     "na",
+                    "nan",
                     "n/a",
                     "null",
                     "none",
-                    "nan",
                     "#n/a",
-                    "?",
-                    "-",
-                    ".",
-                    "nil",
-                    "n/d",
-                    "#null!",
-                    "#value!",
-                    "#num!",
-                    "undefined",
                 }
 
                 def is_null_token(tok: str) -> bool:
@@ -419,8 +425,11 @@ def clean(
 
             import numpy as np
 
+            sep, enc = _detect_text_dialect(str(resolved_path), ext)
             df = pd.read_csv(
                 resolved_path,
+                sep=sep,
+                encoding=enc,
                 skip_blank_lines=False,
                 na_filter=False,
                 dtype=str,
@@ -435,6 +444,38 @@ def clean(
                     df.loc[mask, c] = np.nan
         else:
             df = load_dataframe(path if is_in_memory else resolved_path)
+
+        orig_num_types: dict[str, str] = {
+            c.name: c.type_str for c in p.columns if c.type_str in ("int", "float")
+        }
+
+        def _restore_numeric_dtypes(frame: Any) -> Any:
+            if not orig_num_types:
+                return frame
+            out_frame = frame.copy()
+            for cname, ctype in orig_num_types.items():
+                if cname not in out_frame.columns:
+                    continue
+                if pd.api.types.is_object_dtype(
+                    out_frame[cname]
+                ) or pd.api.types.is_string_dtype(out_frame[cname]):
+                    coerced_col = pd.to_numeric(out_frame[cname], errors="coerce")
+                    if coerced_col.isna().sum() > out_frame[cname].isna().sum():
+                        continue
+                    if ctype == "int":
+                        non_na = coerced_col.dropna()
+                        if not non_na.empty and (non_na % 1 == 0).all():
+                            try:
+                                out_frame[cname] = (
+                                    coerced_col.astype("int64")
+                                    if coerced_col.isna().sum() == 0
+                                    else coerced_col.astype("Int64")
+                                )
+                                continue
+                            except (ValueError, TypeError, OverflowError):
+                                pass
+                    out_frame[cname] = coerced_col
+            return out_frame
 
         rows_before = len(df)
         cols_before = len(df.columns)
@@ -526,6 +567,14 @@ def clean(
                                 _console.print(
                                     f"     [yellow]{warn_sym}[/yellow]  {safe_display} — {coerced_count} values could not be parsed as numbers and were treated as missing before imputation."
                                 )
+                            audit_actions.append(
+                                {
+                                    "column": col_name,
+                                    "action": "impute",
+                                    "fill_value": str(fill_val),
+                                    "cells_fixed": expected_fix,
+                                }
+                            )
                     else:
                         m = col_data.mode()
                         fill_val = m[0] if not m.empty else "Unknown"
@@ -544,14 +593,14 @@ def clean(
                             f" {arrow_r} mode imputed ({fill_val})"
                             f"      [dim]{expected_fix} cells[/dim]"
                         )
-                    audit_actions.append(
-                        {
-                            "column": col_name,
-                            "action": "impute",
-                            "fill_value": str(fill_val),
-                            "cells_fixed": expected_fix,
-                        }
-                    )
+                        audit_actions.append(
+                            {
+                                "column": col_name,
+                                "action": "impute",
+                                "fill_value": str(fill_val),
+                                "cells_fixed": expected_fix,
+                            }
+                        )
 
             elif action == "encode":
                 if col_name in df.columns:
@@ -579,6 +628,12 @@ def clean(
                     if pd.notna(upper):
                         mask = numeric_col > upper
                         clipped = int(mask.sum())
+                        if (
+                            clipped > 0
+                            and pd.api.types.is_integer_dtype(df[col_name])
+                            and not float(upper).is_integer()
+                        ):
+                            df[col_name] = df[col_name].astype(float)
                         _assign_masked_value(pd, df, col_name, mask, upper)
                         _console.print(
                             f"  [green]{check_sym}[/green]  {safe_display}"
@@ -667,10 +722,17 @@ def clean(
             if (is_in_memory and not output)
             else (output if output else str(resolved_path))
         )
+        typed_df = _restore_numeric_dtypes(df)
+        target_ext = Path(target_path).suffix.lower() if target_path else ""
+        df_to_write = (
+            df
+            if target_path is not None and target_ext in (".csv", ".tsv", ".txt")
+            else typed_df
+        )
 
         exec_record, out_path, backup_path, manifest_path = (
             execute_cleaning_transaction(
-                df=df,
+                df=df_to_write,
                 plan=plan,
                 target_path=target_path,
                 audit_actions=audit_actions,
@@ -736,7 +798,7 @@ def clean(
             else:
                 _console.print()
 
-        return df
+        return typed_df
 
     finally:
         if is_in_memory:
