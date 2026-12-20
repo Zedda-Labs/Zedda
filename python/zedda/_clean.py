@@ -378,6 +378,10 @@ def clean(
             _console.print(
                 f"  [green]{check_sym}  No auto-fixable issues — data is already clean![/green]\n"
             )
+            if is_in_memory:
+                from ._resolve import load_dataframe
+
+                return load_dataframe(resolved_path)
             return None
 
         # ── Load the data ───────────────────────────────────────────
@@ -696,8 +700,12 @@ def clean(
                 "cols_after": cols_after,
                 "actions": audit_actions,
             }
-            with open(audit_path, "w", encoding="utf-8") as f:
-                json.dump(audit_data, f, indent=2, ensure_ascii=False)
+            from ._format import atomic_write_text
+
+            atomic_write_text(
+                audit_path,
+                json.dumps(audit_data, indent=2, ensure_ascii=False),
+            )
 
         _console.print("\n[bold]Output[/bold]")
         if out_path is not None:
