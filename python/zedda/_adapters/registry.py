@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import Any, cast
 
 from .._errors import ZeddaError, ZeddaTypeError
 from . import InputAdapter
@@ -15,7 +15,7 @@ from .parquet_adapter import ParquetAdapter
 class AdapterRegistry:
     """Registry for resolving data sources to the appropriate InputAdapter."""
 
-    _extension_map: dict[str, type[InputAdapter]] = {
+    _extension_map: dict[str, type[Any]] = {
         ".csv": CSVAdapter,
         ".txt": CSVAdapter,
         ".tsv": CSVAdapter,
@@ -49,7 +49,7 @@ class AdapterRegistry:
 
             if ext in cls._extension_map:
                 adapter_cls = cls._extension_map[ext]
-                return adapter_cls(path, **kwargs)
+                return cast(InputAdapter, adapter_cls(path, **kwargs))
             else:
                 raise ZeddaError(f"Unsupported file format: {ext}")
 

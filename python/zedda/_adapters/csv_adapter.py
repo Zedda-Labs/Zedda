@@ -4,6 +4,7 @@ import os
 import tempfile
 import threading
 from collections.abc import Iterator
+from typing import Any
 
 from .. import fasteda_core as _core
 from .._models import InputMeta
@@ -56,7 +57,7 @@ class CSVAdapter(InputAdapter):
         self.is_sampled = is_sampled
         self.sample_size = sample_size
         self.correlate = correlate
-        self._profile = None
+        self._profile: Any = None
         self._encoding = "utf-8"
         self._delimiter = ","
         self._quotechar = '"'
@@ -114,8 +115,8 @@ class CSVAdapter(InputAdapter):
             )
         else:
             # Detect BOM and encoding. Native parsing also receives the result.
-            with open(self.path, "rb") as f:
-                raw = f.read(4)
+            with open(self.path, "rb") as fb:
+                raw = fb.read(4)
                 if raw.startswith(b"\xef\xbb\xbf"):
                     self._encoding = "utf-8-sig"
                 elif raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
@@ -125,8 +126,8 @@ class CSVAdapter(InputAdapter):
 
             # Sniff delimiter and quotechar
             try:
-                with open(self.path, encoding=self._encoding) as f:
-                    sample = f.read(1024 * 10)
+                with open(self.path, encoding=self._encoding) as ft:
+                    sample = ft.read(1024 * 10)
                     sniffer = csv.Sniffer()
                     if sample:
                         dialect = sniffer.sniff(sample, delimiters=",\t;|:")
@@ -138,7 +139,7 @@ class CSVAdapter(InputAdapter):
                             ":",
                         ):
                             self._delimiter = dialect.delimiter
-                        if self._requested_quotechar is None:
+                        if self._requested_quotechar is None and dialect.quotechar:
                             self._quotechar = dialect.quotechar
                         if self._requested_escapechar is None:
                             self._escapechar = dialect.escapechar or "\0"

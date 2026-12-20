@@ -39,7 +39,7 @@ class DataFrameAdapter(InputAdapter):
         self.correlate = kwargs.get("correlate", False)
         self.is_sampled = kwargs.get("is_sampled", False)
         self.sample_size = kwargs.get("sample_size")
-        self._profile = None
+        self._profile: Any = None
         self._exact_evidence: dict[str, dict[str, Any]] = {}
 
         # Check if pandas

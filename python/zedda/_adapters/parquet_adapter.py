@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import time
 from collections.abc import Iterator
+from typing import Any
 
 from .. import fasteda_core as _core
 from .._constants import ARROW_ARRAY_SIZE as _ARROW_ARRAY_SIZE
@@ -42,8 +43,8 @@ class ParquetAdapter(InputAdapter):
         self.is_sampled = is_sampled
         self.sample_size = sample_size
         self.correlate = correlate
-        self._profile = None
-        self._footer_metrics = {}
+        self._profile: Any = None
+        self._footer_metrics: dict[str, dict[str, Metric]] = {}
         self._total_rows = 0
         self._num_row_groups = 0
         self._final_is_sampled = False
