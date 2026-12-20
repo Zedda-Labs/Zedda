@@ -210,7 +210,11 @@ def compare(
 
     import zedda as zd
 
-    zd.compare(path_a, path_b)
+    try:
+        zd.compare(path_a, path_b)
+    except Exception as e:
+        console.print(f"[red]Error:[/red] {rich_escape(e)}")
+        raise typer.Exit(1) from e
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -258,30 +262,50 @@ def info(
                 import pyarrow.parquet as pq
 
                 rows = pq.ParquetFile(path).metadata.num_rows
-            except ImportError:
+            except ImportError as exc:
                 console.print(
-                    "[dim]Row count requires pyarrow for Parquet files (pip install zedda[parquet]).[/dim]"
+                    "[red]Row count requires pyarrow for Parquet files (pip install zedda[parquet]).[/red]"
                 )
+                raise typer.Exit(1) from exc
         elif ext in (".arrow", ".ipc"):
             try:
                 import pyarrow as pa
                 import pyarrow.ipc as ipc
 
                 with pa.OSFile(path, "rb") as f:
-                    rows = ipc.open_file(f).read_all().num_rows
-            except ImportError:
+                    reader = ipc.open_file(f)
+                    rows = (
+                        sum(
+                            reader.get_batch(i).num_rows
+                            for i in range(reader.num_record_batches)
+                        )
+                        if reader.num_record_batches == 0
+                        else None
+                    )
+                if rows is None:
+                    try:
+                        import pyarrow.dataset as ds
+
+                        rows = ds.dataset(path, format="ipc").count_rows()
+                    except Exception:
+                        import pyarrow.feather as feather
+
+                        rows = feather.read_table(path, columns=[]).num_rows
+            except ImportError as exc:
                 console.print(
-                    "[dim]Row count requires pyarrow for Arrow IPC files (pip install zedda[parquet]).[/dim]"
+                    "[red]Row count requires pyarrow for Arrow IPC files (pip install zedda[parquet]).[/red]"
                 )
+                raise typer.Exit(1) from exc
         elif ext == ".feather":
             try:
                 import pyarrow.feather as feather
 
-                rows = feather.read_table(path).num_rows
-            except ImportError:
+                rows = feather.read_table(path, columns=[]).num_rows
+            except ImportError as exc:
                 console.print(
-                    "[dim]Row count requires pyarrow for Feather files (pip install zedda[parquet]).[/dim]"
+                    "[red]Row count requires pyarrow for Feather files (pip install zedda[parquet]).[/red]"
                 )
+                raise typer.Exit(1) from exc
         else:
             from zedda._scan import count_lines
 
@@ -291,6 +315,8 @@ def info(
 
         if rows is not None:
             console.print(f"[bold]Rows:[/bold]  [green]{rows:,}[/green]          ")
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[dim]Row count failed: {rich_escape(e)}[/dim]")
 
@@ -460,6 +486,9 @@ def clean(
     output: str | None = typer.Option(
         None, "-o", "--output", help="Output file path (default: overwrites original)"
     ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview cleaning plan without modifying files"
+    ),
 ):
     """
     [bold green]Auto-clean a dataset[/bold green] with backup and audit trail.
@@ -471,15 +500,18 @@ def clean(
         zedda clean titanic.csv -o titanic_clean.csv
     """
     if not Path(path).exists():
-        console.print(f"[red]Error:[/red] File not found: {path}")
+        console.print(f"[red]Error:[/red] File not found: {rich_escape(path)}")
         raise typer.Exit(1)
 
     import zedda as zd
 
     try:
-        zd.clean(path, output=output, dry_run=False, approved=True)
+        if dry_run:
+            zd.clean(path, output=output, dry_run=True)
+        else:
+            zd.clean(path, output=output, dry_run=False, approved=True)
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {rich_escape(e)}")
         raise typer.Exit(1) from e
 
 
@@ -629,7 +661,7 @@ def validate(
     try:
         report = zd.validate(path, rules=rules_dict)
         print(repr(report))
-        if fail_on_error and report.failed:
+        if fail_on_error and not report.passed:
             raise typer.Exit(1)
     except typer.Exit:
         raise
@@ -643,9 +675,11 @@ def validate(
 # ─────────────────────────────────────────────────────────────────
 def _add_ai_insights(result) -> None:
     """Call LLM API for dataset insights."""
-    api_key = os.environ.get("ZEDDA_AI_KEY", "")
+    api_key = os.environ.get("ZEDDA_AI_KEY") or os.environ.get("GROQ_API_KEY", "")
     if not api_key:
-        console.print("\n[yellow]Tip:[/yellow] Set ZEDDA_AI_KEY for AI insights.")
+        console.print(
+            "\n[yellow]Tip:[/yellow] Set ZEDDA_AI_KEY or GROQ_API_KEY for AI insights."
+        )
         return
 
     try:

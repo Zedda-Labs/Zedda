@@ -488,6 +488,111 @@ static void test_dictionary_categorical_and_datetime_and_sampled_nulls() {
     printf("PASS\n");
 }
 
+void test_part2_modern_types_offsets_and_compact_corr() {
+    printf("  test_part2_modern_types_offsets_and_compact_corr... ");
+    // Build schema: sv (vu string_view), dec (d:10,2), dur (tDu), pad_str (u), int_a (l), int_b (l)
+    // Slice offset = 1 on string_view (3 logical rows out of 4 backing items)
+    ArrowSchema s_cols[6] = {
+        {"vu", "sv", nullptr, 0, 0, nullptr, nullptr, dummy_release_schema, nullptr},
+        {"d:10,2", "dec", nullptr, 0, 0, nullptr, nullptr, dummy_release_schema, nullptr},
+        {"tDu", "dur", nullptr, 0, 0, nullptr, nullptr, dummy_release_schema, nullptr},
+        {"u", "bad_var", nullptr, 0, 0, nullptr, nullptr, dummy_release_schema, nullptr},
+        {"l", "int_a", nullptr, 0, 0, nullptr, nullptr, dummy_release_schema, nullptr},
+        {"l", "int_b", nullptr, 0, 0, nullptr, nullptr, dummy_release_schema, nullptr},
+    };
+    ArrowSchema* s_ptrs[6] = {&s_cols[0], &s_cols[1], &s_cols[2], &s_cols[3], &s_cols[4], &s_cols[5]};
+    ArrowSchema root_s{"+s", nullptr, nullptr, 0, 6, s_ptrs, nullptr, dummy_release_schema, nullptr};
+
+    // sv backing items (4 items, batch sliced at offset=1 => "hi", "long_variadic_string!", "hi")
+    struct View16 {
+        int32_t size;
+        uint8_t rest[12];
+    };
+    const char variadic[] = "long_variadic_string!";
+    int64_t var_lens[1] = {static_cast<int64_t>(sizeof(variadic) - 1)};
+    View16 sv_views[4]{};
+    // item 0 (skipped by offset=1): inline "skip"
+    sv_views[0].size = 4;
+    memcpy(sv_views[0].rest, "skip", 4);
+    // item 1: inline "hi"
+    sv_views[1].size = 2;
+    memcpy(sv_views[1].rest, "hi", 2);
+    // item 2: out-of-line len=21, prefix "long", buf_idx=0, offset=0
+    sv_views[2].size = 21;
+    memcpy(sv_views[2].rest, "long", 4);
+    int32_t b_idx = 0, b_off = 0;
+    memcpy(sv_views[2].rest + 4, &b_idx, 4);
+    memcpy(sv_views[2].rest + 8, &b_off, 4);
+    // item 3: inline "hi"
+    sv_views[3].size = 2;
+    memcpy(sv_views[3].rest, "hi", 2);
+    const void* sv_bufs[4] = {nullptr, sv_views, variadic, var_lens};
+
+    // dec: 1234 (12.34), -5678 (-56.78), 1234 (12.34)
+    uint8_t dec_bytes[48]{};
+    auto set_i128 = [](uint8_t* dst, int64_t v) {
+        uint64_t lo = static_cast<uint64_t>(v);
+        int64_t hi = (v < 0) ? -1LL : 0LL;
+        memcpy(dst, &lo, 8);
+        memcpy(dst + 8, &hi, 8);
+    };
+    set_i128(dec_bytes, 1234);
+    set_i128(dec_bytes + 16, -5678);
+    set_i128(dec_bytes + 32, 1234);
+    const void* dec_bufs[2] = {nullptr, dec_bytes};
+
+    // dur (3 rows)
+    int64_t dur_vals[3] = {1000, 2000, 1000};
+    const void* dur_bufs[2] = {nullptr, dur_vals};
+
+    // bad_var: malformed decreasing offset at row 1 (start=5, end=2 => treated cleanly as null!)
+    int32_t bad_offs[4] = {0, 5, 2, 4};
+    const char bad_bytes[] = "hello!!";
+    const void* bad_bufs[3] = {nullptr, bad_offs, bad_bytes};
+
+    // int_a, int_b perfectly correlated (r = 1.0)
+    int64_t ia[3] = {1, 2, 3};
+    int64_t ib[3] = {10, 20, 30};
+    const void* ia_bufs[2] = {nullptr, ia};
+    const void* ib_bufs[2] = {nullptr, ib};
+
+    ArrowArray a_cols[6] = {
+        {3, 0, 1, 4, 0, sv_bufs, nullptr, nullptr, dummy_release_array, nullptr},
+        {3, 0, 0, 2, 0, dec_bufs, nullptr, nullptr, dummy_release_array, nullptr},
+        {3, 0, 0, 2, 0, dur_bufs, nullptr, nullptr, dummy_release_array, nullptr},
+        {3, 0, 0, 3, 0, bad_bufs, nullptr, nullptr, dummy_release_array, nullptr},
+        {3, 0, 0, 2, 0, ia_bufs, nullptr, nullptr, dummy_release_array, nullptr},
+        {3, 0, 0, 2, 0, ib_bufs, nullptr, nullptr, dummy_release_array, nullptr},
+    };
+    ArrowArray* a_ptrs[6] = {&a_cols[0], &a_cols[1], &a_cols[2], &a_cols[3], &a_cols[4], &a_cols[5]};
+    const void* root_buf[1] = {nullptr};
+    ArrowArray root_a{3, 0, 0, 1, 6, root_buf, a_ptrs, nullptr, dummy_release_array, nullptr};
+
+    zedda::ArrowProfiler profiler("modern.arrow", 3, true);
+    profiler.consume_batch(reinterpret_cast<uintptr_t>(&root_s), reinterpret_cast<uintptr_t>(&root_a));
+    auto res = profiler.finalize();
+
+    require_ap(res.columns[0].type_str == "str", "Expected vu type_str == str");
+    require_ap(res.columns[0].unique_exact == 2, "Expected sliced vu unique_exact == 2 (hi, long...)");
+    require_ap(res.columns[0].min_str_len == 2 && res.columns[0].max_str_len == 21, "Expected vu min/max lens");
+
+    require_ap(res.columns[1].type_str == "float", "Expected decimal128 type_str == float");
+    require_ap(res.columns[1].valid_count == 3, "Expected decimal128 valid_count == 3");
+    require_ap(std::abs(res.columns[1].val_min - (-56.78)) < 1e-6 && std::abs(res.columns[1].val_max - 12.34) < 1e-6,
+               "Expected exact decimal128 min/max");
+
+    require_ap(res.columns[2].type_str == "datetime", "Expected duration type_str == datetime");
+    require_ap(res.columns[2].unique_exact == 2, "Expected duration unique_exact == 2");
+
+    require_ap(res.columns[3].null_count == 1 && res.columns[3].valid_count == 2,
+               "Expected decreasing offset row handled safely as null");
+
+    require_ap(!res.correlations.empty() && std::abs(res.correlations[0].r - 1.0) < 1e-9,
+               "Expected int_a <-> int_b r == 1.0 under numeric-only pair_accs_");
+
+    printf("PASS\n");
+}
+
 int main() {
     printf("test_arrow_profiler:\n");
     test_column_count_mismatch_throws();
@@ -502,6 +607,7 @@ int main() {
     test_wide_correlate_flag();
     test_small_int_correlations_and_binary();
     test_dictionary_categorical_and_datetime_and_sampled_nulls();
+    test_part2_modern_types_offsets_and_compact_corr();
     printf("All arrow_profiler tests passed.\n");
     return 0;
 }

@@ -1251,7 +1251,7 @@ def validate(
     report.indeterminate_rules = indeterminate_rules
     report.failed = any_critical_failure or (failed_rules > 0)
 
-    if fail_on_error and (any_critical_failure or report.failed):
+    if fail_on_error and not report.passed:
         print(repr(report), file=sys.stderr)
         sys.exit(1)
 
