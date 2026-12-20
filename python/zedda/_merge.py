@@ -269,12 +269,11 @@ def merge(
                 )
                 continue
 
-            profiles.append(p)
             from ._resolve import load_dataframe
 
-            file_names.append(name)
-
             df = load_dataframe(file_path)
+            profiles.append(p)
+            file_names.append(name)
             dataframes.append(df)
 
             _console.print(
@@ -392,6 +391,10 @@ def merge(
                         for b in range(a + 1, len(sorted_idxs)):
                             overlap_counts[(sorted_idxs[a], sorted_idxs[b])] += 1
 
+                unique_dup_extra = sum(
+                    max(0, len(set(idx_list)) - 1) for idx_list in grouped
+                )
+
                 # Print in the original i < j order
                 for i in range(len(file_names)):
                     for j in range(i + 1, len(file_names)):
@@ -402,16 +405,22 @@ def merge(
                                 f"  [yellow]{warn_sym}[/yellow]  {count} duplicate rows found "
                                 f"between {f1} and {f2}"
                             )
-                            if dedup:
+                            if dedup and all(
+                                set(df.columns) == ref_cols for df in dataframes[1:]
+                            ):
                                 _console.print(
                                     f"     [dim]Keeping first occurrence, removing from "
                                     f"{f2}.[/dim]"
+                                )
+                            elif dedup:
+                                _console.print(
+                                    "     [dim]Note: full-row dedup applies across all union columns.[/dim]"
                                 )
                             else:
                                 _console.print(
                                     "     [dim]Keeping all occurrences (dedup=False).[/dim]"
                                 )
-                            total_dupes_removed += count
+                total_dupes_removed += unique_dup_extra
 
     if total_dupes_removed == 0:
         _console.print(f"  [green]{check_sym}[/green]  No duplicate rows found")
@@ -435,21 +444,31 @@ def merge(
                 )
                 if other_col is None or other_col.type_str not in ("int", "float"):
                     continue
-                # FIX BUG-26: Use abs(col.mean) to handle negative means.
-                if (
-                    col.mean is not None
-                    and abs(col.mean) > 1e-10
-                    and other_col.mean is not None
-                ):
-                    shift_pct = (other_col.mean - col.mean) / abs(col.mean) * 100
-                    if abs(shift_pct) > 15:
-                        has_shift = True
-                        _console.print(
-                            f"  [yellow]{warn_sym}[/yellow]  '{rich_escape(col.name)}' — "
-                            f"{file_names[i]} is {shift_pct:+.0f}% "
-                            f"{'above' if shift_pct > 0 else 'below'} "
-                            f"{file_names[0]} mean, worth investigating"
+                if col.mean is not None and other_col.mean is not None:
+                    if abs(col.mean) > 1e-10:
+                        shift_pct = (other_col.mean - col.mean) / abs(col.mean) * 100
+                        if abs(shift_pct) > 15:
+                            has_shift = True
+                            _console.print(
+                                f"  [yellow]{warn_sym}[/yellow]  '{rich_escape(col.name)}' — "
+                                f"{file_names[i]} is {shift_pct:+.0f}% "
+                                f"{'above' if shift_pct > 0 else 'below'} "
+                                f"{file_names[0]} mean, worth investigating"
+                            )
+                    elif abs(other_col.mean - col.mean) > 1e-10:
+                        std_scale = float(getattr(col, "std", None) or getattr(col, "stddev", None) or 0.0)
+                        z_shift = (
+                            abs(other_col.mean - col.mean) / std_scale
+                            if std_scale > 1e-10
+                            else float("inf")
                         )
+                        if z_shift > 0.25:
+                            has_shift = True
+                            _console.print(
+                                f"  [yellow]{warn_sym}[/yellow]  '{rich_escape(col.name)}' — "
+                                f"{file_names[i]} shifted from {col.mean:.4g} to "
+                                f"{other_col.mean:.4g}, worth investigating"
+                            )
 
     if not has_shift:
         _console.print(
@@ -461,17 +480,18 @@ def merge(
     _console.print("[bold]Merging[/bold]")
     t0 = time.perf_counter()
 
+    if policy == "intersection" and not common_cols:
+        raise ZeddaError(
+            "No common columns found across inputs for policy='intersection'."
+        )
+
     # Apply schema policy
     has_file_inputs = any(isinstance(p, (str, Path)) for p in paths)
     should_track_provenance = track_source or has_file_inputs
 
     prepared_dfs = []
     for i, df in enumerate(dataframes):
-        cur = (
-            df[common_cols].copy()
-            if (policy == "intersection" and common_cols)
-            else df.copy()
-        )
+        cur = df[common_cols].copy() if policy == "intersection" else df.copy()
         if track_source:
             cur["_source"] = file_names[i]
         if should_track_provenance:

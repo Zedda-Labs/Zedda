@@ -37,7 +37,7 @@ def generate_fix_code(p: Any) -> dict:
     all_code = []
 
     # Priority order: drop > impute > clip > encode
-    action_priority = {"drop": 1, "impute": 2, "clip": 3, "encode": 4}
+    action_priority = {"drop": 1, "drop_invalid": 2, "impute": 3, "clip": 4, "encode": 5}
 
     for col in p.columns:
         issues = detect_column_issues(col, p)
@@ -65,7 +65,7 @@ def generate_fix_code(p: Any) -> dict:
         code_line = best_action.get("fix_code", "")
         itype = best_issue["type"]
 
-        if itype in ("high_nulls", "moderate_nulls"):
+        if itype in ("high_nulls", "moderate_nulls", "type_mismatch"):
             null_fixes.append((display_line, code_line))
         elif itype == "outlier":
             outlier_fixes.append((display_line, code_line))
@@ -139,7 +139,7 @@ def apply_fixes_to_dataframe(df: Any, p: Any) -> Any:
                     .clip(upper=upper)
                 )
 
-    # Apply ID integer and clean constant drops
+    # Apply ID integer and constant drops (matching detect_column_issues null_pct <= 50)
     drop_cols: list[str] = []
     for col in p.columns:
         if col.name not in df.columns:
@@ -149,12 +149,12 @@ def apply_fixes_to_dataframe(df: Any, p: Any) -> Any:
         null_pct = float(getattr(col, "null_pct", 0.0) or 0.0)
         if (
             col.type_str == "int" and unique_pct > 95 and not is_outlier_column(col)
-        ) or (is_const and null_pct <= 1.0):
+        ) or (is_const and null_pct <= 50.0):
             drop_cols.append(col.name)
     if drop_cols:
         df = df.drop(columns=drop_cols, errors="ignore")
 
-    # Apply encoding fixes for high-cardinality string columns
+    # Apply encoding fixes for high-cardinality string columns (impute missing first)
     for col in p.columns:
         if (
             col.type_str in ("str", "unknown")
@@ -162,6 +162,10 @@ def apply_fixes_to_dataframe(df: Any, p: Any) -> Any:
             and col.unique_approx is not None
             and col.unique_approx > 50
         ):
+            if df[col.name].isna().any():
+                m = df[col.name].mode()
+                fill_s = m[0] if not m.empty else "Unknown"
+                df[col.name] = df[col.name].fillna(fill_s)
             df[col.name] = pd.Categorical(df[col.name]).codes
 
     return df
