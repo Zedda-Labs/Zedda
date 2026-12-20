@@ -293,6 +293,7 @@ def _ask_pattern_b(p: Any, question: str):
             col
             for col in p.columns
             if col.type_str in ("int", "float")
+            and col.unique_approx is not None
             and col.unique_approx <= 2
             and col.val_min == 0
             and col.val_max == 1
@@ -727,13 +728,15 @@ def _ask_pattern_d(p: Any, question: str):
         is_int = lambda c: c.type_str == "int"
         lines = []
         for c in outliers:
+            c_mean = getattr(c, "mean", None)
+            c_max = getattr(c, "val_max", None)
             ratio_str = (
-                f"{(c.val_max / c.mean):.0f}x" if getattr(c, "mean", 0) > 0 else "far"
+                f"{(c_max / c_mean):.0f}x"
+                if c_mean is not None and c_mean > 0 and c_max is not None
+                else "far"
             )
-            lines.append(
-                f"  {c.name}: max={_format_num(c.val_max, is_int(c))} is "
-                f"{ratio_str} above mean"
-            )
+            max_str = _format_num(c_max, is_int(c)) if c_max is not None else "N/A"
+            lines.append(f"  {c.name}: max={max_str} is {ratio_str} above mean")
         return (
             f"{len(outliers)} column(s) with potential outliers:\n" + "\n".join(lines),
             True,
@@ -746,6 +749,7 @@ def _ask_pattern_d(p: Any, question: str):
             c
             for c in p.columns
             if c.type_str in ("int", "float")
+            and c.unique_approx is not None
             and c.unique_approx <= 2
             and c.val_min == 0
             and c.val_max == 1
@@ -806,7 +810,9 @@ def _ask_pattern_d(p: Any, question: str):
         skewed = [
             c
             for c in p.columns
-            if c.type_str in ("int", "float") and abs(c.skewness) > threshold
+            if c.type_str in ("int", "float")
+            and c.skewness is not None
+            and abs(c.skewness) > threshold
         ]
         if not skewed:
             return (
@@ -856,7 +862,9 @@ def _ask_pattern_d(p: Any, question: str):
     if any(
         kw in q_lower for kw in ("high cardinality", "high-cardinality", "many unique")
     ):
-        high_card = [c for c in p.columns if c.unique_approx > 50]
+        high_card = [
+            c for c in p.columns if c.unique_approx is not None and c.unique_approx > 50
+        ]
         if not high_card:
             return (
                 "No high-cardinality columns found (threshold: >50 unique values).",
@@ -1599,7 +1607,8 @@ def answer_target_column(question: str, p):
                 if getattr(c, "type_str", "") in ("int", "float")
                 and getattr(c, "val_min", -1) == 0
                 and getattr(c, "val_max", -1) == 1
-                and getattr(c, "unique_approx", 0) <= 2
+                and (c_uniq := getattr(c, "unique_approx", None)) is not None
+                and c_uniq <= 2
             ),
             None,
         )
