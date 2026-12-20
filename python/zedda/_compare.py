@@ -87,17 +87,27 @@ def compute_distribution_shift(
         if ca.type_str not in ("int", "float") or cb.type_str not in ("int", "float"):
             continue
         # Skip ID-like columns (unique_pct > 95)
-        if ca.unique_pct > 95 or cb.unique_pct > 95:
+        if (ca.unique_pct or 0.0) > 95 or (cb.unique_pct or 0.0) > 95:
             continue
         # Skip binary target columns (0/1)
         # FIX BUG-22: Check both A and B for binary column guard.
-        if (ca.val_min == 0 and ca.val_max == 1 and ca.unique_approx <= 2) or (
-            cb.val_min == 0 and cb.val_max == 1 and cb.unique_approx <= 2
+        if (
+            ca.val_min == 0
+            and ca.val_max == 1
+            and ca.unique_approx is not None
+            and ca.unique_approx <= 2
+        ) or (
+            cb.val_min == 0
+            and cb.val_max == 1
+            and cb.unique_approx is not None
+            and cb.unique_approx <= 2
         ):
             continue
 
         mean_a = ca.mean
         mean_b = cb.mean
+        if mean_a is None or mean_b is None:
+            continue
         shift_abs = mean_b - mean_a
 
         # FIX BUG-23: Handle zero/near-zero means to avoid inf shift.
@@ -146,14 +156,14 @@ def compute_distribution_shift(
         drift_reason = None
 
         has_bins = bool(ca_bins and cb_bins and sum(ca_bins) > 0 and sum(cb_bins) > 0)
-        has_ranges = (
-            ca_min is not None
-            and ca_max is not None
-            and cb_min is not None
-            and cb_max is not None
-        )
 
-        if not has_bins or not has_ranges:
+        if (
+            not has_bins
+            or ca_min is None
+            or ca_max is None
+            or cb_min is None
+            or cb_max is None
+        ):
             drift_status = "INDETERMINATE"
             drift_reason = "Insufficient histogram bin or range evidence in profile"
             uncertainty = "HIGH"

@@ -399,9 +399,9 @@ def merge(
         for col in ref_profile.columns:
             if col.type_str not in ("int", "float"):
                 continue
-            if (
-                col.type_str == "int" and col.unique_pct > 95
-            ) or col.unique_approx <= 2:
+            if (col.type_str == "int" and (col.unique_pct or 0.0) > 95) or (
+                col.unique_approx is not None and col.unique_approx <= 2
+            ):
                 continue
             for i, other_p in enumerate(profiles[1:], 1):
                 other_col = next(

@@ -37,8 +37,9 @@ def generate_plan(p: Any) -> CleaningPlan:
         col_name = getattr(col, "name", "<col>")
         null_pct = getattr(col, "null_pct", 0.0)
         type_str = getattr(col, "type_str", "unknown")
-        unique_pct = getattr(col, "unique_pct", 0.0)
-        unique_approx = getattr(col, "unique_approx", 0.0)
+        unique_pct = getattr(col, "unique_pct", None)
+        unique_pct = 0.0 if unique_pct is None else float(unique_pct)
+        unique_approx = getattr(col, "unique_approx", None)
         is_constant = getattr(col, "is_constant", False)
 
         # High nulls -> drop (all column types, matching collect_warnings/clean)
@@ -98,7 +99,11 @@ def generate_plan(p: Any) -> CleaningPlan:
             continue
 
         # High cardinality string -> encode
-        if type_str in ("str", "unknown") and unique_approx > 50:
+        if (
+            type_str in ("str", "unknown")
+            and unique_approx is not None
+            and unique_approx > 50
+        ):
             changes.append(
                 Change(
                     column=col_name,
