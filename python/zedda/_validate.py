@@ -302,10 +302,13 @@ def validate(
     schema: dict[str, dict[str, Any]] | None = None,
 ) -> ValidationReport:
     """Validate data against a declarative rule contract."""
-    if rules is None and schema is not None:
-        rules = schema
-    elif rules is None and schema is None:
-        raise TypeError("validate() missing required argument 'rules' (or 'schema')")
+    if rules is None:
+        if schema is not None:
+            rules = schema
+        else:
+            raise TypeError(
+                "validate() missing required argument 'rules' (or 'schema')"
+            )
 
     # FIX BUG-13: Warn on unknown rule names.
     _KNOWN_RULES = {

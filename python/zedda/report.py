@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import math
 import os
 import time as _time
@@ -708,17 +709,23 @@ def report(data, output: str | None = None, out_file: str | None = None) -> str:
     )
     from zedda import __version__
 
+    def _plain_escape(val: str) -> str:
+        return str(val)
+
+    rich_escape: Callable[[str], str]
+
     # Try importing Rich for pretty terminal feedback
     try:
         from rich.console import Console
-        from rich.markup import escape as rich_escape
+        from rich.markup import escape as _rich_escape
 
         _con = Console()
         _rich = True
+        rich_escape = _rich_escape
     except ImportError:
         _con = None
         _rich = False
-        rich_escape = str
+        rich_escape = _plain_escape
 
     def _print(msg):
         if _rich and _con:
@@ -779,39 +786,41 @@ def report(data, output: str | None = None, out_file: str | None = None) -> str:
 
         # Determine output path
         if output is None and out_file is None:
-            output = f"{stem}_report.html"
+            out_path = f"{stem}_report.html"
         elif output is None:
-            output = out_file
+            out_path = str(out_file)
+        else:
+            out_path = str(output)
 
         # Write file atomically
         from ._format import atomic_write_text
 
-        atomic_write_text(output, html)
+        atomic_write_text(out_path, html)
 
-        file_size = os.path.getsize(output)
+        file_size = os.path.getsize(out_path)
         size_str = (
             f"{file_size / 1024:.0f} KB"
             if file_size < 1024 * 1024
             else f"{file_size / (1024 * 1024):.1f} MB"
         )
-        file_uri = Path(output).resolve().as_uri()
+        file_uri = Path(out_path).resolve().as_uri()
 
         if _rich and _con:
             from rich.text import Text
 
-            link_text = Text(str(output), style=f"link {file_uri}")
+            link_text = Text(str(out_path), style=f"link {file_uri}")
             _con.print(
                 "\n[bold green]Report saved[/bold green]   ",
                 link_text,
                 f" ({size_str})",
             )
         else:
-            _print(f"\nReport saved   {output} ({size_str})")
+            _print(f"\nReport saved   {out_path} ({size_str})")
         _print(
             "[dim]No external requests  |  opens offline  |  share via email/Slack[/dim]\n"
         )
 
-        return str(Path(output).resolve())
+        return str(Path(out_path).resolve())
 
     finally:
         if is_temp:

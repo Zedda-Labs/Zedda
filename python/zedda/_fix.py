@@ -10,6 +10,7 @@ Internal — not part of the public API.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from ._warnings import is_outlier_column, detect_column_issues, get_fix_action
@@ -57,7 +58,7 @@ def generate_fix_code(p: Any) -> dict:
                 best_issue = issue
                 best_action = action
 
-        if not best_action:
+        if not best_action or best_issue is None:
             continue
 
         display_line = best_action.get("message", "")
@@ -121,7 +122,7 @@ def apply_fixes_to_dataframe(df: Any, p: Any) -> Any:
             elif col.type_str in ("str", "unknown"):
                 m = df[col.name].mode()
                 if not m.empty:
-                    df[col.name] = df[col.name].fillna(m[0]).infer_objects(copy=False)
+                    df[col.name] = df[col.name].fillna(m[0]).infer_objects()
 
     # Apply outlier fixes (clip, not log1p — FIX P-C2)
     for col in p.columns:
@@ -184,17 +185,23 @@ def fix(
     from ._format import safe_symbol
     from pathlib import Path
 
+    def _plain_escape(val: str) -> str:
+        return str(val)
+
+    rich_escape: Callable[[str], str]
+
     try:
         from rich.console import Console
-        from rich.markup import escape as rich_escape
+        from rich.markup import escape as _rich_escape
         from rich.panel import Panel
 
         _console_default = Console()
         _rich_default = True
+        rich_escape = _rich_escape
     except ImportError:
         _console_default = None
         _rich_default = False
-        rich_escape = str
+        rich_escape = _plain_escape
 
     import sys
 
@@ -251,7 +258,7 @@ def fix(
                 best_issue = issue
                 best_action = action
 
-        if not best_action:
+        if not best_action or best_issue is None:
             continue
 
         arrow_r = safe_symbol("→", "->")
