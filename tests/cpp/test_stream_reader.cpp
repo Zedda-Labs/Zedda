@@ -383,6 +383,34 @@ void test_fallback_nulls_and_mid_quotes() {
     std::cout << "PASS ✓\n";
 }
 
+void test_quoted_trailing_and_hyphen_datetime() {
+    std::cout << "\n=== BUG-07: Quoted trailing chars & hyphenated string datetime guard ===\n";
+    const std::string p = "test_bug07_sr.csv";
+    {
+        std::ofstream f(p);
+        f << "word,note,v\n";
+        f << "mother-in-law,\"hello\" extra,10\n";
+        f << "e-commerce,\"ok\",20\n";
+    }
+    zedda::CsvStreamReader reader(p);
+    if (!reader.open()) { std::cerr << "open failed\n"; std::abort(); }
+    auto accs = reader.make_accumulators();
+    while (!reader.done()) reader.read_chunk(accs);
+    for (auto& a : accs) a.finalize();
+    reader.close();
+    std::remove(p.c_str());
+
+    if (reader.rows_read() != 2 || accs[0].type != zedda::ColumnType::STRING
+        || accs[2].valid_count != 2 || std::fabs(accs[2].mean - 15.0) >= 1e-6) {
+        std::cerr << "FAILED: rows=" << reader.rows_read()
+                  << " t0=" << zedda::column_type_str(accs[0].type)
+                  << " v_valid=" << accs[2].valid_count
+                  << " v_mean=" << accs[2].mean << "\n";
+        std::abort();
+    }
+    std::cout << "PASS ✓\n";
+}
+
 int main() {
     std::cout << std::unitbuf; // Force flush after every print
     std::cout << "zedda — StreamReader tests\n";
@@ -400,6 +428,7 @@ int main() {
     test_custom_quote_and_escape();   // Group D
     test_utf16_csv();                 // Group D
     test_fallback_nulls_and_mid_quotes();
+    test_quoted_trailing_and_hyphen_datetime();
 
     std::cout << "\nDone! StreamReader ready hai!\n";
     return 0;
