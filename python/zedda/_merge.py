@@ -177,9 +177,10 @@ def merge(
             "pandas is required for merge(). Run: pip install pandas"
         ) from e
 
+    from ._format import rich_escape
+
     try:
         from rich.console import Console
-        from rich.markup import escape as rich_escape
 
         _console_default = Console()
         _rich_default = True
@@ -265,7 +266,7 @@ def merge(
                 if strict:
                     raise ZeddaError(f"Failed to scan input '{name}': {e}") from e
                 _console.print(
-                    f"  [red]{crit_sym}[/red] {name}  [dim]skipped: {e}[/dim]"
+                    f"  [red]{crit_sym}[/red] {rich_escape(name)}  [dim]skipped: {rich_escape(e)}[/dim]"
                 )
                 continue
 
@@ -277,7 +278,7 @@ def merge(
             dataframes.append(df)
 
             _console.print(
-                f"  [green]{check_sym}[/green] {name}  "
+                f"  [green]{check_sym}[/green] {rich_escape(name)}  "
                 f"[dim]{p.num_rows:,} rows · {p.num_cols} cols · "
                 f"{p.overall_null_pct:.1f}% nulls[/dim]"
             )
@@ -314,13 +315,13 @@ def merge(
             schema_ok = False
             if missing:
                 _console.print(
-                    f"  [red]{crit_sym}[/red]  {file_names[i]}: missing columns "
-                    f"[red]{', '.join(missing)}[/red]"
+                    f"  [red]{crit_sym}[/red]  {rich_escape(file_names[i])}: missing columns "
+                    f"[red]{rich_escape(', '.join(sorted(map(str, missing))))}[/red]"
                 )
             if extra:
                 _console.print(
-                    f"  [yellow]{warn_sym}[/yellow]  {file_names[i]}: extra columns "
-                    f"[yellow]{', '.join(extra)}[/yellow]"
+                    f"  [yellow]{warn_sym}[/yellow]  {rich_escape(file_names[i])}: extra columns "
+                    f"[yellow]{rich_escape(', '.join(sorted(map(str, extra))))}[/yellow]"
                 )
         # FIX BUG-25: In strict mode, also compare dtypes between DataFrames.
         elif policy == "strict" or strict:
@@ -332,8 +333,8 @@ def merge(
             if dtype_mismatches:
                 schema_ok = False
                 _console.print(
-                    f"  [yellow]{warn_sym}[/yellow]  {file_names[i]}: dtype mismatches in "
-                    f"[yellow]{', '.join(sorted(dtype_mismatches))}[/yellow]"
+                    f"  [yellow]{warn_sym}[/yellow]  {rich_escape(file_names[i])}: dtype mismatches in "
+                    f"[yellow]{rich_escape(', '.join(sorted(map(str, dtype_mismatches))))}[/yellow]"
                 )
 
     if not schema_ok and (policy == "strict" or strict):
@@ -400,7 +401,10 @@ def merge(
                     for j in range(i + 1, len(file_names)):
                         count = overlap_counts.get((i, j), 0)
                         if count > 0:
-                            f1, f2 = file_names[i], file_names[j]
+                            f1, f2 = (
+                                rich_escape(file_names[i]),
+                                rich_escape(file_names[j]),
+                            )
                             _console.print(
                                 f"  [yellow]{warn_sym}[/yellow]  {count} duplicate rows found "
                                 f"between {f1} and {f2}"
@@ -451,9 +455,9 @@ def merge(
                             has_shift = True
                             _console.print(
                                 f"  [yellow]{warn_sym}[/yellow]  '{rich_escape(col.name)}' — "
-                                f"{file_names[i]} is {shift_pct:+.0f}% "
+                                f"{rich_escape(file_names[i])} is {shift_pct:+.0f}% "
                                 f"{'above' if shift_pct > 0 else 'below'} "
-                                f"{file_names[0]} mean, worth investigating"
+                                f"{rich_escape(file_names[0])} mean, worth investigating"
                             )
                     elif abs(other_col.mean - col.mean) > 1e-10:
                         std_scale = float(
@@ -470,7 +474,7 @@ def merge(
                             has_shift = True
                             _console.print(
                                 f"  [yellow]{warn_sym}[/yellow]  '{rich_escape(col.name)}' — "
-                                f"{file_names[i]} shifted from {col.mean:.4g} to "
+                                f"{rich_escape(file_names[i])} shifted from {col.mean:.4g} to "
                                 f"{other_col.mean:.4g}, worth investigating"
                             )
 

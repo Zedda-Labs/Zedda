@@ -26,6 +26,8 @@ import typer
 from rich.console import Console
 from rich.panel import Panel
 
+from ._format import rich_escape
+
 # SEC-P07: removed sys.path.insert to prevent shadowing stdlib modules in production
 
 app = typer.Typer(
@@ -99,7 +101,7 @@ def run(
     """
     # Validate file exists
     if not Path(path).exists():
-        console.print(f"[red]Error:[/red] File not found: {path}")
+        console.print(f"[red]Error:[/red] File not found: {rich_escape(path)}")
         raise typer.Exit(1)
 
     # Import here so CLI starts fast even if core is loading
@@ -124,7 +126,8 @@ def run(
             missing_cols = [c for c in requested_cols if c not in existing_names]
             if missing_cols:
                 console.print(
-                    f"[yellow]Warning:[/yellow] Column(s) not found: {', '.join(missing_cols)}"
+                    f"[yellow]Warning:[/yellow] Column(s) not found: "
+                    f"{rich_escape(', '.join(missing_cols))}"
                 )
             filtered_cols = [c for c in full_result.columns if c.name in requested_set]
             if not filtered_cols:
@@ -164,7 +167,7 @@ def run(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {rich_escape(e)}")
         raise typer.Exit(1) from e
 
     # AI insights
@@ -177,7 +180,7 @@ def run(
             raise typer.Exit(1)
         file_uri = Path(out).resolve().as_uri()
         console.print(
-            f"\n[green]Report saved:[/green] [link={file_uri}]{out}[/link] (Ctrl/Cmd + Click to open)"
+            f"\n[green]Report saved:[/green] [link={file_uri}]{rich_escape(out)}[/link] (Ctrl/Cmd + Click to open)"
         )
 
 
@@ -202,7 +205,7 @@ def compare(
     """
     for p in [path_a, path_b]:
         if not Path(p).exists():
-            console.print(f"[red]Error:[/red] File not found: {p}")
+            console.print(f"[red]Error:[/red] File not found: {rich_escape(p)}")
             raise typer.Exit(1)
 
     import zedda as zd
@@ -229,7 +232,7 @@ def info(
         zedda info data.csv
     """
     if not Path(path).exists():
-        console.print(f"[red]Error:[/red] File not found: {path}")
+        console.print(f"[red]Error:[/red] File not found: {rich_escape(path)}")
         raise typer.Exit(1)
 
     p = Path(path)
@@ -237,9 +240,9 @@ def info(
 
     console.print(
         Panel(
-            f"[bold]File:[/bold]  {p.name}\n"
+            f"[bold]File:[/bold]  {rich_escape(p.name)}\n"
             f"[bold]Size:[/bold]  {size_mb:.2f} MB\n"
-            f"[bold]Path:[/bold]  {p.resolve()}",
+            f"[bold]Path:[/bold]  {rich_escape(p.resolve())}",
             title="[bold blue]File Info[/bold blue]",
             border_style="blue",
         )
@@ -289,7 +292,7 @@ def info(
         if rows is not None:
             console.print(f"[bold]Rows:[/bold]  [green]{rows:,}[/green]          ")
     except Exception as e:
-        console.print(f"[dim]Row count failed: {e}[/dim]")
+        console.print(f"[dim]Row count failed: {rich_escape(e)}[/dim]")
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -329,7 +332,7 @@ def scan(
         else:
             # FIX BUG-29: Provide default terminal output when --json is not set.
             console.print(
-                f"\n[bold blue]zedda scan[/bold blue]  ·  {Path(path).name}\n"
+                f"\n[bold blue]zedda scan[/bold blue]  ·  {rich_escape(Path(path).name)}\n"
             )
             console.print(f"  [bold]Rows:[/bold]    {getattr(res, 'num_rows', '?'):,}")
             console.print(f"  [bold]Columns:[/bold] {getattr(res, 'num_cols', '?'):,}")
@@ -343,11 +346,11 @@ def scan(
                     type_str = getattr(c, "type_str", "?")
                     null_pct = getattr(c, "null_pct", 0.0)
                     console.print(
-                        f"    {c.name:30s}  {type_str:8s}  null={null_pct:.1f}%"
+                        f"    {rich_escape(c.name):30s}  {rich_escape(type_str):8s}  null={null_pct:.1f}%"
                     )
             console.print()
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {rich_escape(e)}")
         raise typer.Exit(1) from e
 
 
@@ -651,7 +654,7 @@ def _add_ai_insights(result) -> None:
         insights = get_insights(result)
         console.print(
             Panel(
-                insights,
+                rich_escape(insights),
                 title="[bold magenta]AI Insights[/bold magenta]",
                 border_style="magenta",
             )
@@ -660,7 +663,7 @@ def _add_ai_insights(result) -> None:
         from zedda._format import redact_secrets
 
         # SEC-P04: Redact API key & token patterns to prevent leaking secrets in terminal output
-        error_msg = redact_secrets(str(e))
+        error_msg = rich_escape(redact_secrets(str(e)))
         console.print(f"[yellow]AI insights unavailable:[/yellow] {error_msg}")
 
 
@@ -674,7 +677,7 @@ def _save_html(result, out_path: str) -> bool:
         out_dir = Path(out_path).parent
         if not out_dir.exists():
             console.print(
-                f"[red]Error:[/red] Output directory does not exist: {out_dir}"
+                f"[red]Error:[/red] Output directory does not exist: {rich_escape(out_dir)}"
             )
             return False
 
@@ -682,7 +685,7 @@ def _save_html(result, out_path: str) -> bool:
         atomic_write_text(out_path, html)
         return True
     except Exception as e:
-        console.print(f"[yellow]HTML export unavailable:[/yellow] {e}")
+        console.print(f"[yellow]HTML export unavailable:[/yellow] {rich_escape(e)}")
         return False
 
 

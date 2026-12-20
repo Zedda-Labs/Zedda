@@ -127,14 +127,8 @@ def _ask_validate_path(path: str) -> None:
     if "\x00" in str(path):
         raise ValueError("Path contains null bytes — rejected.")
 
-    # SEC-Q01: must exist and be a file
-    if not os.path.exists(path):
-        raise FileNotFoundError(path)
-    if not os.path.isfile(path):
-        raise ValueError(f"'{path}' is a directory, not a file.")
-
-    # SEC-Q02: block system-critical root paths.
-    # FIX P-H1: Use Path.relative_to() for proper containment check.
+    # SEC-Q02: block system-critical root paths BEFORE os.path.exists()
+    # to avoid filesystem existence probing on protected directories.
     real = Path(os.path.realpath(path))
     for blocked in _ASK_BLOCKED_ROOTS:
         try:
@@ -143,13 +137,19 @@ def _ask_validate_path(path: str) -> None:
         except ValueError:
             continue
 
-    # SEC-Q03: extension must be in the allowlist
+    # SEC-Q03: extension must be in the allowlist (checked before exists())
     ext = os.path.splitext(path)[1].lower()
     if ext not in _ASK_ALLOWED_EXT:
         raise ValueError(
             f"Unsupported format '{ext}'. Supported: "
             + ", ".join(sorted(_ASK_ALLOWED_EXT))
         )
+
+    # SEC-Q01: must exist and be a file
+    if not os.path.exists(path):
+        raise FileNotFoundError(path)
+    if not os.path.isfile(path):
+        raise ValueError(f"'{path}' is a directory, not a file.")
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -1117,10 +1117,22 @@ def _build_ask_context(p: Any, question: str) -> str:
     return _json.dumps(context, separators=(",", ":"))
 
 
+def _is_blocked_ai_ip(ip_obj: Any) -> bool:
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_unspecified
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+    )
+
+
 def _resolve_ai_endpoint() -> str:
     """Resolve and validate the configured Zedda AI HTTPS endpoint URL."""
     import ipaddress
     import os
+    import socket
     from urllib.parse import urlparse
 
     default_url = "https://api.groq.com/openai/v1/chat/completions"
@@ -1138,7 +1150,7 @@ def _resolve_ai_endpoint() -> str:
         "localhost",
         "localhost.localdomain",
         "metadata.google.internal",
-    } or host.endswith(".local"):
+    } or host.endswith((".local", ".internal", ".localhost")):
         raise ZeddaError(
             f"Blocked ZEDDA_AI_ENDPOINT hostname '{parsed.hostname}': "
             "local or metadata hosts are disallowed."
@@ -1147,13 +1159,28 @@ def _resolve_ai_endpoint() -> str:
         ip = ipaddress.ip_address(host)
     except ValueError:
         ip = None
-    if ip is not None and (
-        ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast
-    ):
-        raise ZeddaError(
-            f"Blocked ZEDDA_AI_ENDPOINT address '{parsed.hostname}': "
-            "loopback/link-local addresses are disallowed."
-        )
+    if ip is not None:
+        if _is_blocked_ai_ip(ip):
+            raise ZeddaError(
+                f"Blocked ZEDDA_AI_ENDPOINT address '{parsed.hostname}': "
+                "private/loopback/link-local addresses are disallowed."
+            )
+    else:
+        try:
+            port = parsed.port or 443
+            addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            for info in addr_infos:
+                raw_addr = str(info[4][0])
+                # Strip IPv6 scope ID if present
+                clean_addr = raw_addr.split("%", 1)[0]
+                resolved_ip = ipaddress.ip_address(clean_addr)
+                if _is_blocked_ai_ip(resolved_ip):
+                    raise ZeddaError(
+                        f"Blocked ZEDDA_AI_ENDPOINT host '{parsed.hostname}': "
+                        "resolves to private/loopback/link-local address."
+                    )
+        except socket.gaierror:
+            pass
     return endpoint
 
 
@@ -1213,12 +1240,40 @@ def _ask_zedda_ai(context_json: str, question: str, model: str):
     }
 
     try:
-        resp = _requests.post(
-            endpoint,
-            headers=headers,
-            json=payload,
-            timeout=10,  # SEC-Q07
-        )
+        import inspect
+
+        accepts_allow_redirects = False
+        try:
+            sig = inspect.signature(_requests.post)
+            accepts_allow_redirects = "allow_redirects" in sig.parameters or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            pass
+
+        if accepts_allow_redirects:
+            resp = _requests.post(
+                endpoint,
+                headers=headers,
+                json=payload,
+                timeout=10,  # SEC-Q07
+                allow_redirects=False,
+            )
+        else:
+            resp = _requests.post(
+                endpoint,
+                headers=headers,
+                json=payload,
+                timeout=10,  # SEC-Q07
+            )
+        if getattr(resp, "is_redirect", False) or (
+            300 <= getattr(resp, "status_code", 200) < 400
+        ):
+            return (
+                None,
+                "Zedda AI request was blocked due to unsafe HTTP redirect.",
+            )
         resp.raise_for_status()
         data = resp.json()
         answer = data["choices"][0]["message"]["content"].strip()
@@ -1490,10 +1545,8 @@ def ask(
         resolved_path, is_in_memory = _resolve_input(path)
         path_display = str(resolved_path) if not is_in_memory else "<DataFrame>"
         # FIX L-19: Use module-level `time` import (was re-imported as _time).
-        # ── SEC-Q01/Q02/Q03: Validate path ────────────────────────
+        # ── SEC-Q01/Q02/Q03: Validate path BEFORE exists check ─────
         if not is_in_memory:
-            if not Path(str(resolved_path)).exists():
-                raise ZeddaError(f"File not found: {resolved_path}")
             assert isinstance(resolved_path, str)
             _ask_validate_path(resolved_path)
 
@@ -1593,17 +1646,20 @@ def ask(
         return answer_text
 
     except Exception as exc:
+        from ._format import redact_secrets
+
+        safe_err = redact_secrets(str(exc))
         if not print_output:
-            return f"Error: {exc}"
+            return f"Error: {safe_err}"
         if isinstance(exc, ZeddaError):
             raise
         if isinstance(exc, FileNotFoundError):
-            raise ZeddaError(f"File not found: {exc}") from exc
+            raise ZeddaError(f"File not found: {safe_err}") from exc
         if isinstance(exc, ValueError):
-            raise ZeddaError(f"Invalid input: {exc}") from exc
+            raise ZeddaError(f"Invalid input: {safe_err}") from exc
         if isinstance(exc, PermissionError):
-            raise ZeddaError(f"Access denied: {exc}") from exc
-        raise ZeddaError(f"zd.ask() error: {type(exc).__name__}: {exc}") from exc
+            raise ZeddaError(f"Access denied: {safe_err}") from exc
+        raise ZeddaError(f"zd.ask() error: {type(exc).__name__}: {safe_err}") from exc
     finally:
         if is_in_memory and resolved_path:
             _cleanup_temp(resolved_path)

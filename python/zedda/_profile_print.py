@@ -25,6 +25,7 @@ from ._format import (
     quality_label as _quality_label,
     render_quality_bar as _render_quality_bar,
     render_shape_descriptor as _render_shape_descriptor,
+    rich_escape,
     safe_symbol as _safe_symbol,
 )
 from ._warnings import (
@@ -84,7 +85,6 @@ class SilentString(str):
 try:
     from rich import box
     from rich.console import Console
-    from rich.markup import escape as rich_escape
     from rich.panel import Panel
     from rich.table import Table
     from rich.text import Text

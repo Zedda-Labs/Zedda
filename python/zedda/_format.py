@@ -43,6 +43,17 @@ def redact_secrets(text: str) -> str:
     return _SECRET_PATTERNS.sub(_mask, str(text))
 
 
+def rich_escape(value: Any) -> str:
+    """Escape Rich console markup tags so untrusted strings render literally."""
+    s = str(value)
+    try:
+        from rich.markup import escape as _rich_escape
+
+        return _rich_escape(s)
+    except Exception:
+        return s.replace("[", "\\[")
+
+
 def atomic_write_text(
     target_path: str | Path, content: str, encoding: str = "utf-8"
 ) -> Path:
