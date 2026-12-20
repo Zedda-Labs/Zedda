@@ -51,7 +51,7 @@ void consume_int_col(
     HyperLogLog& hll)
 {
     const IntT* data = reinterpret_cast<const IntT*>(buf1);
-    if (data == nullptr) {
+    if (data == nullptr || child->offset < 0 || num_rows <= 0) {
         for (int64_t i = 0; i < num_rows; ++i) acc.update_null();
         return;
     }
@@ -87,33 +87,43 @@ void consume_varlen_col(
     ColumnAccumulator& acc,
     HyperLogLog& hll)
 {
-    const OffsetT* offsets = (child->n_buffers > 1 && child->buffers[1])
+    const OffsetT* offsets = (child->buffers && child->n_buffers > 1 && child->buffers[1])
         ? reinterpret_cast<const OffsetT*>(child->buffers[1]) : nullptr;
-    const char* str_data = (child->n_buffers > 2 && child->buffers[2])
+    const char* str_data = (child->buffers && child->n_buffers > 2 && child->buffers[2])
         ? reinterpret_cast<const char*>(child->buffers[2]) : nullptr;
-    if (offsets == nullptr) {
+    if (offsets == nullptr || child->offset < 0 || num_rows <= 0) {
         for (int64_t i = 0; i < num_rows; ++i) acc.update_null();
         return;
     }
     static const uint64_t kEmptyStrHash = HyperLogLog::hash_string(std::string_view(""));
     const int64_t off = child->offset;
 
+    auto consume_cell = [&](int64_t adj_i) {
+        const OffsetT start = offsets[adj_i];
+        const OffsetT end = offsets[adj_i + 1];
+        if (start < 0 || end < start) {
+            acc.update_null();
+            return;
+        }
+        const OffsetT len = end - start;
+        if (str_data != nullptr && len > 0) {
+            std::string_view sv(str_data + start, static_cast<size_t>(len));
+            const uint64_t h = HyperLogLog::hash_string(sv);
+            if (acc.update_string_sv_hashed(sv, h)) {
+                hll.add_hash(h);
+            }
+        } else if (len == 0) {
+            if (acc.update_string_sv_hashed(std::string_view(""), kEmptyStrHash)) {
+                hll.add_hash(kEmptyStrHash);
+            }
+        } else {
+            acc.update_null();
+        }
+    };
+
     if (!validity_bitmap) {
         for (int64_t i = 0; i < num_rows; ++i) {
-            const int64_t adj_i = i + off;
-            const OffsetT start = offsets[adj_i];
-            const OffsetT len   = offsets[adj_i + 1] - start;
-            if (str_data != nullptr && len > 0) {
-                std::string_view sv(str_data + start, static_cast<size_t>(len));
-                const uint64_t h = HyperLogLog::hash_string(sv);
-                if (acc.update_string_sv_hashed(sv, h)) {
-                    hll.add_hash(h);
-                }
-            } else {
-                if (acc.update_string_sv_hashed(std::string_view(""), kEmptyStrHash)) {
-                    hll.add_hash(kEmptyStrHash);
-                }
-            }
+            consume_cell(i + off);
         }
         return;
     }
@@ -123,21 +133,149 @@ void consume_varlen_col(
         if (arrow_is_null(validity_bitmap, adj_i)) {
             acc.update_null();
         } else {
-            const OffsetT start = offsets[adj_i];
-            const OffsetT len   = offsets[adj_i + 1] - start;
-            if (str_data != nullptr && len > 0) {
-                std::string_view sv(str_data + start, static_cast<size_t>(len));
-                const uint64_t h = HyperLogLog::hash_string(sv);
-                if (acc.update_string_sv_hashed(sv, h)) {
-                    hll.add_hash(h);
-                }
-            } else {
-                if (acc.update_string_sv_hashed(std::string_view(""), kEmptyStrHash)) {
-                    hll.add_hash(kEmptyStrHash);
-                }
-            }
+            consume_cell(adj_i);
         }
     }
+}
+
+void consume_string_view_col(
+    struct ArrowArray* child,
+    const uint8_t* validity_bitmap,
+    int64_t num_rows,
+    ColumnAccumulator& acc,
+    HyperLogLog& hll)
+{
+    const uint8_t* views = (child->buffers && child->n_buffers > 1 && child->buffers[1])
+        ? reinterpret_cast<const uint8_t*>(child->buffers[1]) : nullptr;
+    if (views == nullptr || child->offset < 0 || num_rows <= 0) {
+        for (int64_t i = 0; i < num_rows; ++i) acc.update_null();
+        return;
+    }
+    const int64_t num_variadic = (child->n_buffers > 3) ? (child->n_buffers - 3) : 0;
+    const int64_t* var_lengths = (child->n_buffers > 2 && child->buffers[child->n_buffers - 1])
+        ? reinterpret_cast<const int64_t*>(child->buffers[child->n_buffers - 1]) : nullptr;
+    static const uint64_t kEmptyStrHash = HyperLogLog::hash_string(std::string_view(""));
+    const int64_t off = child->offset;
+
+    for (int64_t i = 0; i < num_rows; ++i) {
+        const int64_t adj_i = i + off;
+        if (arrow_is_null(validity_bitmap, adj_i)) {
+            acc.update_null();
+            continue;
+        }
+        const uint8_t* v = views + static_cast<size_t>(adj_i) * 16;
+        int32_t len = 0;
+        std::memcpy(&len, v, 4);
+        if (len < 0) {
+            acc.update_null();
+            continue;
+        }
+        if (len == 0) {
+            if (acc.update_string_sv_hashed(std::string_view(""), kEmptyStrHash)) {
+                hll.add_hash(kEmptyStrHash);
+            }
+            continue;
+        }
+        std::string_view sv;
+        if (len <= 12) {
+            sv = std::string_view(reinterpret_cast<const char*>(v + 4), static_cast<size_t>(len));
+        } else {
+            int32_t buf_idx = -1;
+            int32_t buf_off = -1;
+            std::memcpy(&buf_idx, v + 8, 4);
+            std::memcpy(&buf_off, v + 12, 4);
+            if (buf_idx < 0 || static_cast<int64_t>(buf_idx) >= num_variadic || buf_off < 0) {
+                acc.update_null();
+                continue;
+            }
+            const void* vbuf = child->buffers[2 + buf_idx];
+            if (vbuf == nullptr) {
+                acc.update_null();
+                continue;
+            }
+            if (var_lengths != nullptr) {
+                int64_t end_off = static_cast<int64_t>(buf_off) + static_cast<int64_t>(len);
+                if (end_off > var_lengths[buf_idx]) {
+                    acc.update_null();
+                    continue;
+                }
+            }
+            sv = std::string_view(reinterpret_cast<const char*>(vbuf) + buf_off, static_cast<size_t>(len));
+        }
+        const uint64_t h = HyperLogLog::hash_string(sv);
+        if (acc.update_string_sv_hashed(sv, h)) {
+            hll.add_hash(h);
+        }
+    }
+}
+
+bool parse_decimal_format(std::string_view fmt, int& scale_out, int& bits_out) {
+    if (fmt.size() < 5 || fmt.substr(0, 2) != "d:") return false;
+    std::string_view rest = fmt.substr(2);
+    size_t c1 = rest.find(',');
+    if (c1 == std::string_view::npos) return false;
+    std::string_view after_prec = rest.substr(c1 + 1);
+    size_t c2 = after_prec.find(',');
+    std::string_view scale_sv = (c2 == std::string_view::npos) ? after_prec : after_prec.substr(0, c2);
+    int64_t scale_val = 0;
+    bool neg = false;
+    size_t idx = 0;
+    if (idx < scale_sv.size() && scale_sv[idx] == '-') {
+        neg = true;
+        ++idx;
+    }
+    if (idx >= scale_sv.size()) return false;
+    for (; idx < scale_sv.size(); ++idx) {
+        char ch = scale_sv[idx];
+        if (ch < '0' || ch > '9') return false;
+        scale_val = scale_val * 10 + (ch - '0');
+    }
+    scale_out = static_cast<int>(neg ? -scale_val : scale_val);
+    bits_out = 128;
+    if (c2 != std::string_view::npos) {
+        std::string_view bw = after_prec.substr(c2 + 1);
+        if (bw == "256") bits_out = 256;
+    }
+    return true;
+}
+
+inline double decode_decimal_bytes(const uint8_t* ptr, int bits, double scale_mul) {
+    if (bits == 256) {
+        uint64_t limbs[4];
+        std::memcpy(limbs, ptr, 32);
+        const bool is_neg = (static_cast<int64_t>(limbs[3]) < 0);
+        uint64_t mag[4];
+        if (is_neg) {
+            uint64_t carry = 1;
+            for (int k = 0; k < 4; ++k) {
+                uint64_t inv = ~limbs[k] + carry;
+                carry = (inv < carry) ? 1 : 0;
+                mag[k] = inv;
+            }
+        } else {
+            for (int k = 0; k < 4; ++k) mag[k] = limbs[k];
+        }
+        double val = static_cast<double>(mag[0])
+            + std::ldexp(static_cast<double>(mag[1]), 64)
+            + std::ldexp(static_cast<double>(mag[2]), 128)
+            + std::ldexp(static_cast<double>(mag[3]), 192);
+        if (is_neg) val = -val;
+        return val * scale_mul;
+    }
+    uint64_t lo = 0;
+    int64_t hi = 0;
+    std::memcpy(&lo, ptr, 8);
+    std::memcpy(&hi, ptr + 8, 8);
+    const bool is_neg = (hi < 0);
+    uint64_t abs_lo = lo;
+    uint64_t abs_hi = static_cast<uint64_t>(hi);
+    if (is_neg) {
+        abs_lo = ~lo + 1;
+        abs_hi = ~static_cast<uint64_t>(hi) + (abs_lo == 0 ? 1ULL : 0ULL);
+    }
+    double val = static_cast<double>(abs_lo) + std::ldexp(static_cast<double>(abs_hi), 64);
+    if (is_neg) val = -val;
+    return val * scale_mul;
 }
 
 template <typename FloatT>
@@ -150,7 +288,7 @@ void consume_float_col(
     HyperLogLog& hll)
 {
     const FloatT* data = reinterpret_cast<const FloatT*>(buf1);
-    if (data == nullptr) {
+    if (data == nullptr || child->offset < 0 || num_rows <= 0) {
         for (int64_t i = 0; i < num_rows; ++i) acc.update_null();
         return;
     }
@@ -214,17 +352,21 @@ ColumnType classify_arrow_format(std::string_view fmt) {
         fmt == "i" || fmt == "I" || fmt == "l" || fmt == "L") {
         return ColumnType::INTEGER;
     }
-    if (fmt == "e" || fmt == "f" || fmt == "g") {
+    if (fmt == "e" || fmt == "f" || fmt == "g" ||
+        (fmt.length() >= 5 && fmt.substr(0, 2) == "d:")) {
         return ColumnType::FLOAT;
     }
     if (fmt == "b") {
         return ColumnType::BOOLEAN;
     }
-    if (fmt == "u" || fmt == "U" || fmt == "z" || fmt == "Z") {
+    if (fmt == "u" || fmt == "U" || fmt == "z" || fmt == "Z" ||
+        fmt == "vu" || fmt == "vz") {
         return ColumnType::STRING;
     }
     if (fmt.length() >= 2 &&
-        (fmt.substr(0, 2) == "td" || fmt.substr(0, 2) == "tt" || fmt.substr(0, 2) == "ts")) {
+        (fmt.substr(0, 2) == "td" || fmt.substr(0, 2) == "tt" ||
+         fmt.substr(0, 2) == "ts" || fmt.substr(0, 2) == "tD" ||
+         fmt.substr(0, 2) == "ti")) {
         return ColumnType::DATETIME;
     }
     return ColumnType::UNKNOWN;
@@ -276,7 +418,7 @@ void consume_dict_varlen(
     const uint8_t* dict_valid = (dict_arr && dict_arr->n_buffers > 0 && dict_arr->buffers)
         ? reinterpret_cast<const uint8_t*>(dict_arr->buffers[0]) : nullptr;
 
-    if (!idx_raw || !offsets || dict_arr->length <= 0) {
+    if (!idx_raw || !offsets || dict_arr->length <= 0 || child->offset < 0 || dict_arr->offset < 0 || num_rows <= 0) {
         for (int64_t i = 0; i < num_rows; ++i) acc.update_null();
         return;
     }
@@ -295,11 +437,18 @@ void consume_dict_varlen(
             continue;
         }
         const OffsetT start = offsets[adj_d];
-        const OffsetT len = offsets[adj_d + 1] - start;
+        const OffsetT end = offsets[adj_d + 1];
+        if (start < 0 || end < start) {
+            dict_is_null[static_cast<size_t>(d)] = 1;
+            continue;
+        }
+        const OffsetT len = end - start;
         if (str_data != nullptr && len > 0) {
             std::string_view sv(str_data + start, static_cast<size_t>(len));
             dict_views[static_cast<size_t>(d)] = sv;
             dict_hashes[static_cast<size_t>(d)] = HyperLogLog::hash_string(sv);
+        } else if (len > 0) {
+            dict_is_null[static_cast<size_t>(d)] = 1;
         }
     }
 
@@ -429,6 +578,8 @@ void ArrowProfiler::initialize_columns(struct ArrowSchema* schema) {
     int64_t num_cols = schema->n_children;
     accs_.resize(num_cols);
     hlls_.resize(num_cols);
+    col_to_corr_idx_.assign(num_cols, -1);
+    corr_col_indices_.clear();
     format_strings_.resize(num_cols);
     is_dictionary_.assign(num_cols, false);
     dict_value_formats_.resize(num_cols);
@@ -455,6 +606,10 @@ void ArrowProfiler::initialize_columns(struct ArrowSchema* schema) {
         ColumnType col_type = classify_arrow_format(fmt);
         accs_[i].type = col_type;
         if (col_type == ColumnType::INTEGER || col_type == ColumnType::FLOAT) {
+            if (get_num_format(fmt) != ArrowNumFormat::NONE) {
+                col_to_corr_idx_[i] = static_cast<int64_t>(corr_col_indices_.size());
+                corr_col_indices_.push_back(static_cast<size_t>(i));
+            }
             ++numeric_cols;
         } else if (col_type == ColumnType::UNKNOWN) {
             unsupported_types_[i] = format_strings_[i];
@@ -466,11 +621,13 @@ void ArrowProfiler::initialize_columns(struct ArrowSchema* schema) {
         skip_correlation_ = !correlate_ && (numeric_cols > MAX_CORR_NUMERIC_COLS);
     }
     if (!skip_correlation_) {
-        pair_accs_.resize(pair_count(num_cols));
-        for (int64_t i = 0; i < num_cols; ++i) {
-            for (int64_t j = i + 1; j < num_cols; ++j) {
-                pair_accs_[pair_idx(i, j, num_cols)].col_i = static_cast<int>(i);
-                pair_accs_[pair_idx(i, j, num_cols)].col_j = static_cast<int>(j);
+        const size_t k_corr = corr_col_indices_.size();
+        pair_accs_.resize(pair_count(k_corr));
+        for (size_t a = 0; a < k_corr; ++a) {
+            for (size_t b = a + 1; b < k_corr; ++b) {
+                auto& pa = pair_accs_[pair_idx(a, b, k_corr)];
+                pa.col_i = static_cast<int>(corr_col_indices_[a]);
+                pa.col_j = static_cast<int>(corr_col_indices_[b]);
             }
         }
     }
@@ -554,10 +711,17 @@ void ArrowProfiler::consume_batch(uintptr_t schema_ptr, uintptr_t array_ptr) {
     }
 
     int64_t num_rows = array->length;
+    if (num_rows < 0) {
+        throw std::runtime_error("[zedda] Negative Arrow batch length");
+    }
     rows_processed_ += num_rows;
 
     for (int64_t col = 0; col < array->n_children; ++col) {
         struct ArrowArray* child = array->children[col];
+        if (child == nullptr || child->offset < 0) {
+            for (int64_t i = 0; i < num_rows; ++i) accs_[col].update_null();
+            continue;
+        }
         ColumnType type = accs_[col].type;
         std::string_view fmt = format_strings_[col];
 
@@ -627,6 +791,25 @@ void ArrowProfiler::consume_batch(uintptr_t schema_ptr, uintptr_t array_ptr) {
                         if (accs_[col].update_track(val)) hlls_[col].add(val);
                     }
                 }
+            } else if (fmt.size() >= 5 && fmt.substr(0, 2) == "d:") {
+                int dec_scale = 0;
+                int dec_bits = 128;
+                if (buf1 && parse_decimal_format(fmt, dec_scale, dec_bits) && child->offset >= 0) {
+                    const uint8_t* data = reinterpret_cast<const uint8_t*>(buf1);
+                    const double scale_mul = std::pow(10.0, -dec_scale);
+                    const size_t stride = (dec_bits == 256) ? 32 : 16;
+                    for (int64_t i = 0; i < num_rows; ++i) {
+                        int64_t idx = i + child->offset;
+                        if (is_null(validity_bitmap, idx)) {
+                            accs_[col].update_null();
+                        } else {
+                            double val = decode_decimal_bytes(data + static_cast<size_t>(idx) * stride, dec_bits, scale_mul);
+                            if (accs_[col].update_track(val)) hlls_[col].add(val);
+                        }
+                    }
+                } else {
+                    for (int64_t i = 0; i < num_rows; ++i) accs_[col].update_null();
+                }
             } else {
                 for (int64_t i = 0; i < num_rows; ++i) accs_[col].update_null();
             }
@@ -643,7 +826,7 @@ void ArrowProfiler::consume_batch(uintptr_t schema_ptr, uintptr_t array_ptr) {
             }
         } else if (type == ColumnType::DATETIME) {
             const void* buf1 = (child->buffers && child->n_buffers > 1) ? child->buffers[1] : nullptr;
-            if (fmt == "tdD" || fmt == "tts" || fmt == "ttm") {
+            if (fmt == "tdD" || fmt == "tts" || fmt == "ttm" || fmt == "tiM") {
                 // 32-bit physical width
                 const int32_t* data = reinterpret_cast<const int32_t*>(buf1);
                 for (int64_t i = 0; i < num_rows; ++i) {
@@ -653,8 +836,24 @@ void ArrowProfiler::consume_batch(uintptr_t schema_ptr, uintptr_t array_ptr) {
                         if (accs_[col].update_int64_track(val)) hlls_[col].add(val);
                     }
                 }
+            } else if (fmt == "tin") {
+                // 16-byte MonthDayNano interval
+                const uint8_t* data = reinterpret_cast<const uint8_t*>(buf1);
+                for (int64_t i = 0; i < num_rows; ++i) {
+                    int64_t idx = i + child->offset;
+                    if (is_null(validity_bitmap, idx) || data == nullptr) {
+                        accs_[col].update_null();
+                    } else {
+                        uint64_t lo = 0, hi = 0;
+                        const uint8_t* item = data + static_cast<size_t>(idx) * 16;
+                        std::memcpy(&lo, item, 8);
+                        std::memcpy(&hi, item + 8, 8);
+                        int64_t folded = static_cast<int64_t>(lo ^ (hi * 0x9e3779b97f4a7c15ULL));
+                        if (accs_[col].update_int64_track(folded)) hlls_[col].add(folded);
+                    }
+                }
             } else {
-                // 64-bit physical width (tdm, ttu, ttn, ts...)
+                // 64-bit physical width (tdm, ttu, ttn, ts..., tD..., tiD)
                 const int64_t* data = reinterpret_cast<const int64_t*>(buf1);
                 for (int64_t i = 0; i < num_rows; ++i) {
                     if (is_null(validity_bitmap, i + child->offset) || data == nullptr) accs_[col].update_null();
@@ -668,6 +867,8 @@ void ArrowProfiler::consume_batch(uintptr_t schema_ptr, uintptr_t array_ptr) {
             consume_varlen_col<int32_t>(child, validity_bitmap, num_rows, accs_[col], hlls_[col]);
         } else if (type == ColumnType::STRING && (fmt == "U" || fmt == "Z")) {
             consume_varlen_col<int64_t>(child, validity_bitmap, num_rows, accs_[col], hlls_[col]);
+        } else if (type == ColumnType::STRING && (fmt == "vu" || fmt == "vz")) {
+            consume_string_view_col(child, validity_bitmap, num_rows, accs_[col], hlls_[col]);
         } else {
             // Unhandled types — record as null and log a warning.
             // FIX C-L4: Only warn once per format string to prevent log spam
@@ -696,10 +897,9 @@ void ArrowProfiler::consume_batch(uintptr_t schema_ptr, uintptr_t array_ptr) {
         std::vector<ActiveNumCol> active_cols;
         active_cols.reserve(ncols);
         for (size_t i = 0; i < ncols; ++i) {
-            if (is_dictionary_[i]) continue;
-            if (accs_[i].type != ColumnType::INTEGER && accs_[i].type != ColumnType::FLOAT) continue;
+            if (is_dictionary_[i] || col_to_corr_idx_[i] < 0) continue;
             struct ArrowArray* child_i = array->children[i];
-            if (child_i->null_count == num_rows) continue;
+            if (!child_i || child_i->offset < 0 || child_i->null_count == num_rows) continue;
             ArrowNumFormat nf_i = get_num_format(format_strings_[i]);
             if (nf_i == ArrowNumFormat::NONE || !child_i->buffers || child_i->n_buffers < 2 || !child_i->buffers[1]) continue;
             const uint8_t* val_i = (child_i->n_buffers > 0 && child_i->buffers[0])
@@ -708,6 +908,7 @@ void ArrowProfiler::consume_batch(uintptr_t schema_ptr, uintptr_t array_ptr) {
         }
 
         const size_t k = active_cols.size();
+        const size_t k_corr = corr_col_indices_.size();
         if (k >= 2) {
             static constexpr int64_t CORR_SLICE = 256;
             const size_t slice_stride = static_cast<size_t>(std::min(num_rows, CORR_SLICE));
@@ -823,8 +1024,12 @@ void ArrowProfiler::consume_batch(uintptr_t schema_ptr, uintptr_t array_ptr) {
                     const double* va = &slice_vals[a * slice_stride];
                     const uint8_t* oka = &slice_ok[a * slice_stride];
                     const bool bad_a = (slice_has_bad[a] != 0);
+                    const int64_t ci = col_to_corr_idx_[active_cols[a].col_idx];
                     for (size_t b = a + 1; b < k; ++b) {
-                        auto& pa = pair_accs_[pair_idx(active_cols[a].col_idx, active_cols[b].col_idx, ncols)];
+                        const int64_t cj = col_to_corr_idx_[active_cols[b].col_idx];
+                        const size_t lo_c = static_cast<size_t>(std::min(ci, cj));
+                        const size_t hi_c = static_cast<size_t>(std::max(ci, cj));
+                        auto& pa = pair_accs_[pair_idx(lo_c, hi_c, k_corr)];
                         const double* vb = &slice_vals[b * slice_stride];
                         if (!bad_a && !slice_has_bad[b]) {
                             pa.update_block_clean(va, vb, n);
@@ -1003,13 +1208,12 @@ DatasetProfile ArrowProfiler::finalize() {
     
     // Compute pearson correlations (SEC-C01: skip if wide)
     if (!skip_correlation_) {
-        for (size_t i = 0; i < accs_.size(); ++i) {
-            if (profile.columns[i].type_str != "int" && profile.columns[i].type_str != "float") continue;
-            for (size_t j = i + 1; j < accs_.size(); ++j) {
-                if (profile.columns[j].type_str != "int" && profile.columns[j].type_str != "float") continue;
-                
-                // FIX C-M1: Use packed upper-triangle index.
-                auto& pa = pair_accs_[pair_idx(i, j, accs_.size())];
+        const size_t k_corr = corr_col_indices_.size();
+        for (size_t a = 0; a < k_corr; ++a) {
+            const size_t i = corr_col_indices_[a];
+            for (size_t b = a + 1; b < k_corr; ++b) {
+                const size_t j = corr_col_indices_[b];
+                auto& pa = pair_accs_[pair_idx(a, b, k_corr)];
                 double r = pa.pearson_r();
                 // Correlation threshold 0.5 (Moderate Effect Size)
                 // Justification: In EDA, we want to surface potential relationships 
@@ -1046,6 +1250,8 @@ DatasetProfile ArrowProfiler::finalize() {
     // have been computed. Previously 64 MB stayed allocated until ~ArrowProfiler.
     pair_accs_.clear();
     pair_accs_.shrink_to_fit();
+    col_to_corr_idx_.clear();
+    corr_col_indices_.clear();
 
     finalized_ = true;
     cached_profile_ = profile;

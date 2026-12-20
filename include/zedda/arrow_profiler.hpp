@@ -78,6 +78,8 @@ private:
     std::vector<ColumnAccumulator> accs_;
     std::vector<HyperLogLog> hlls_;
     std::vector<ColumnPairAccumulator> pair_accs_;
+    std::vector<int64_t> col_to_corr_idx_;
+    std::vector<size_t> corr_col_indices_;
     std::vector<std::string> format_strings_;
     std::vector<bool> is_dictionary_;
     std::vector<std::string> dict_value_formats_;
