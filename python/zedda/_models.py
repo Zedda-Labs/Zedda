@@ -274,11 +274,11 @@ class ColumnProfile:
 
     @property
     def total_count(self) -> int:
-        if self.total_count_val is not None:
-            return int(self.total_count_val)
         null_pct_m = self.metrics.get("null_pct")
         if null_pct_m and null_pct_m.coverage:
             return null_pct_m.coverage.rows_examined
+        if self.total_count_val is not None:
+            return int(self.total_count_val)
         valid_m = self.metrics.get("valid_count")
         if valid_m and valid_m.coverage:
             return valid_m.coverage.rows_examined

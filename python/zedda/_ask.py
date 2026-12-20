@@ -1267,8 +1267,9 @@ def _ask_zedda_ai(context_json: str, question: str, model: str):
                 json=payload,
                 timeout=10,  # SEC-Q07
             )
-        if getattr(resp, "is_redirect", False) or (
-            300 <= getattr(resp, "status_code", 200) < 400
+        status_code = getattr(resp, "status_code", None)
+        if getattr(resp, "is_redirect", None) is True or (
+            isinstance(status_code, int) and 300 <= status_code < 400
         ):
             return (
                 None,
