@@ -66,7 +66,13 @@ static void parse_fields_sv(
 {
     fields.clear();
     arena.clear();
-    
+
+    if (len == 0 || std::memchr(line, quote, len) == nullptr) {
+        static const auto split_delim = get_active_delim_splitter();
+        split_delim(line, len, delim, fields);
+        return;
+    }
+
     if (arena.capacity() < len) {
         arena.reserve(std::max(size_t(4096), len));
     }

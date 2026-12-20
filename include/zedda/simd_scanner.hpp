@@ -35,6 +35,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
+#include <vector>
 
 namespace zedda {
 
@@ -98,5 +100,19 @@ ScanFn select_best_scanner() noexcept;
 /// Returns the active scanner, respecting ZEDDA_FORCE_SCALAR=1 env var.
 /// Cached after first call (thread-safe via once_flag).
 ScanFn get_active_scanner() noexcept;
+
+/// Signature for unquoted single-pass delimiter splitting into string_views.
+using SplitDelimFn = void(*)(const char*, size_t, char, std::vector<std::string_view>&);
+
+/// Split a quote-free line on `delim` using portable scalar loop.
+void split_unquoted_scalar(const char* line, size_t len, char delim,
+                           std::vector<std::string_view>& fields);
+
+/// Split a quote-free line on `delim` using AVX2 bitmask extraction.
+void split_unquoted_avx2(const char* line, size_t len, char delim,
+                         std::vector<std::string_view>& fields);
+
+/// Returns active unquoted delimiter splitter, respecting ZEDDA_FORCE_SCALAR=1.
+SplitDelimFn get_active_delim_splitter() noexcept;
 
 } // namespace zedda
