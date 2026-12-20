@@ -22,7 +22,7 @@ LOOKS_GOOD_MAX_UNIQUE_STR = 20
 LOOKS_GOOD_MAX_NULL_PCT = 5.0
 
 
-def compute_ml_readiness_score(p: Any) -> dict:
+def compute_ml_readiness_score(p: Any, target: str | None = None) -> dict:
     """Compute an ML readiness score (0-100) and issue list.
 
     Returns a dict with:
@@ -35,13 +35,48 @@ def compute_ml_readiness_score(p: Any) -> dict:
             is_good: bool — True if column is "looks good"
             good_message: str — reason it's good
         drop_cols: list of str — columns recommended for dropping
-        recommended_feature_count: int — cols - len(drop_cols)
+        recommended_feature_count: int — candidate feature cols minus drop_cols
     """
     score = 100
     issues = []
     drop_cols = []
+    target_matched = False
 
     for col in p.columns:
+        if target and col.name == target:
+            target_matched = True
+            if col.is_constant:
+                issues.append(
+                    {
+                        "column": col.name,
+                        "severity": "critical",
+                        "message": "Target column has constant value (zero variance)",
+                        "fix_code": "",
+                        "is_good": False,
+                    }
+                )
+                score -= 20
+            elif col.null_pct > 50:
+                issues.append(
+                    {
+                        "column": col.name,
+                        "severity": "critical",
+                        "message": f"Target column has {col.null_pct:.1f}% nulls",
+                        "fix_code": "",
+                        "is_good": False,
+                    }
+                )
+                score -= 15
+            else:
+                issues.append(
+                    {
+                        "column": col.name,
+                        "is_good": True,
+                        "good_message": "Target / label column",
+                    }
+                )
+            continue
+
         col_has_issue = False
 
         # High nulls = critical (drop)
@@ -170,7 +205,8 @@ def compute_ml_readiness_score(p: Any) -> dict:
         )
 
     score = max(0, min(100, score))
-    recommended_feature_count = p.num_cols - len(set(drop_cols))
+    feature_total = p.num_cols - (1 if target_matched else 0)
+    recommended_feature_count = max(0, feature_total - len(set(drop_cols)))
 
     return {
         "score": score,
@@ -182,21 +218,31 @@ def compute_ml_readiness_score(p: Any) -> dict:
 
 def _looks_good_message(col) -> str:
     """Generate a 'looks good' message for a healthy column."""
+    unique_approx = getattr(col, "unique_approx", None)
     # Binary target
     if (
         col.type_str in ("int", "float")
         and col.val_min == 0
         and col.val_max == 1
-        and col.unique_approx <= 2
+        and unique_approx is not None
+        and unique_approx <= 2
     ):
         return "binary (0/1), good ML target"
 
     # Low-cardinality categorical
-    if col.type_str == "int" and col.unique_approx <= LOOKS_GOOD_MAX_UNIQUE_INT:
-        return f"{col.unique_approx} unique values, good categorical feature"
+    if (
+        col.type_str == "int"
+        and unique_approx is not None
+        and unique_approx <= LOOKS_GOOD_MAX_UNIQUE_INT
+    ):
+        return f"{unique_approx} unique values, good categorical feature"
 
-    if col.type_str == "str" and col.unique_approx <= LOOKS_GOOD_MAX_UNIQUE_STR:
-        return f"{col.unique_approx} unique values, good categorical feature"
+    if (
+        col.type_str == "str"
+        and unique_approx is not None
+        and unique_approx <= LOOKS_GOOD_MAX_UNIQUE_STR
+    ):
+        return f"{unique_approx} unique values, good categorical feature"
 
     # Clean numeric
     if col.type_str in ("int", "float") and col.null_pct < LOOKS_GOOD_MAX_NULL_PCT:
@@ -279,7 +325,7 @@ def ml_ready(
         p = scan(path, sample_size=sample_size, correlate=correlate)
     total_ms = (time.perf_counter() - t0) * 1000
 
-    readiness_data = compute_ml_readiness_score(p)
+    readiness_data = compute_ml_readiness_score(p, target=target)
     report = dict(readiness_data)
     report["issues"] = [
         i for i in readiness_data.get("issues", []) if not i.get("is_good")
@@ -315,16 +361,10 @@ def ml_ready(
     # ML Readiness Score
     score = readiness_data["score"]
 
-    # Base quality score
-    base_score = 100
-    base_score -= min(40, int(p.overall_null_pct * 2))
-    high_null_cols = sum(1 for c in p.columns if c.has_high_nulls)
-    base_score -= min(20, high_null_cols * 5)
-    constant_cols = sum(1 for c in p.columns if c.is_constant)
-    base_score -= min(20, constant_cols * 10)
-    outlier_cols = sum(1 for c in p.columns if is_outlier_column(c))
-    base_score -= min(20, outlier_cols * 3)
-    base_score = max(0, min(100, base_score))
+    # Base quality score (reuse canonical quality heuristic)
+    from ._profile_print import _quality_score
+
+    base_score = _quality_score(p)
 
     bar = render_quality_bar(score)
     color, label = quality_label(score)
