@@ -209,6 +209,7 @@ class CSVAdapter(InputAdapter):
         self._profile.file_path = self.path
         self._row_count = self._profile.num_rows
         self._col_count = self._profile.num_cols
+        self.is_sampled = bool(getattr(self._profile, "is_sampled", False))
 
     def schema(self) -> DatasetSchema:
         if not self._profile:
@@ -226,15 +227,25 @@ class CSVAdapter(InputAdapter):
         if not self._profile:
             self.open()
 
+        total_rows = self._row_count
+        is_sampled_profile = bool(getattr(self._profile, "is_sampled", self.is_sampled))
+        if is_sampled_profile:
+            from .._scan import count_lines
+
+            line_count = count_lines(self.path)
+            if line_count is not None and line_count > 1:
+                total_rows = max(self._row_count, line_count - 1)
+            coverage_fraction = min(1.0, self._row_count / max(1, total_rows))
+        else:
+            coverage_fraction = 1.0
+
         return InputMeta(
             source_path=self.path,
             source_type="file",
             format="csv",
-            row_count=self._row_count,
+            row_count=total_rows,
             column_count=self._col_count,
-            coverage_fraction=1.0
-            if not self.is_sampled
-            else min(1.0, self.sample_size / max(1, self._row_count)),
+            coverage_fraction=coverage_fraction,
             unsupported_types=sorted(
                 {
                     unsupported

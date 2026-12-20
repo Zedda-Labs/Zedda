@@ -23,6 +23,9 @@ def legacy_to_profile_result(
     num_rows = legacy_profile.num_rows
 
     total_nulls = 0
+    total_examined_cells = 0
+    all_footer_nulls = True
+    max_col_examined = 0
     metric_attrs = (
         ("mean", "mean"),
         ("val_min", "min"),
@@ -45,7 +48,6 @@ def legacy_to_profile_result(
 
         # null_pct
         null_c = getattr(c, "null_count", 0)
-        total_nulls += null_c
         valid_c = getattr(c, "valid_count", getattr(c, "non_null_count", 0))
         invalid_c = getattr(c, "invalid_count", 0)
         parse_error_c = getattr(c, "parse_error_count", 0)
@@ -54,6 +56,19 @@ def legacy_to_profile_result(
             "total_count",
             null_c + valid_c + invalid_c + parse_error_c,
         )
+        max_col_examined = max(max_col_examined, int(total_c))
+        if (
+            footer_metrics
+            and col_name in footer_metrics
+            and "null_count" in footer_metrics[col_name]
+            and footer_metrics[col_name]["null_count"].value is not None
+        ):
+            total_nulls += int(footer_metrics[col_name]["null_count"].value)
+            total_examined_cells += max(0, int(num_rows))
+        else:
+            all_footer_nulls = False
+            total_nulls += int(null_c)
+            total_examined_cells += max(0, int(total_c))
         null_p = round((null_c / total_c) * 100, 2) if total_c > 0 else 0.0
 
         cov = Coverage(rows_examined=total_c, rows_total=num_rows)
@@ -178,17 +193,29 @@ def legacy_to_profile_result(
         )
         cols.append(cp)
 
-    total_cells = legacy_profile.num_rows * legacy_profile.num_cols
-    overall_null_pct = (
-        round((total_nulls / total_cells) * 100, 2) if total_cells > 0 else 0.0
-    )
+    if total_examined_cells > 0:
+        overall_null_pct = round((total_nulls / total_examined_cells) * 100, 2)
+    else:
+        total_cells = legacy_profile.num_rows * legacy_profile.num_cols
+        overall_null_pct = (
+            round((total_nulls / total_cells) * 100, 2) if total_cells > 0 else 0.0
+        )
 
+    overall_examined = (
+        legacy_profile.num_rows
+        if (not is_sampled or (all_footer_nulls and cols))
+        else (max_col_examined if max_col_examined > 0 else legacy_profile.num_rows)
+    )
     overall = {
         "null_pct": Metric(
             value=overall_null_pct,
-            status=MetricStatus.EXACT if not is_sampled else MetricStatus.SAMPLED,
+            status=(
+                MetricStatus.EXACT
+                if (not is_sampled or (all_footer_nulls and bool(cols)))
+                else MetricStatus.SAMPLED
+            ),
             coverage=Coverage(
-                rows_examined=legacy_profile.num_rows,
+                rows_examined=overall_examined,
                 rows_total=legacy_profile.num_rows,
             ),
             method="legacy",

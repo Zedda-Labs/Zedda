@@ -153,12 +153,11 @@ class ColumnProfile:
         ):
             return exact_val
         if m and m.value is not None:
-            if (
-                self.type_str in ("int", "INTEGER")
-                and isinstance(m.value, (int, float))
-                and float(m.value).is_integer()
-            ):
-                return int(m.value)
+            if self.type_str in ("int", "INTEGER"):
+                if isinstance(m.value, int) and not isinstance(m.value, bool):
+                    return m.value
+                if isinstance(m.value, float) and m.value.is_integer():
+                    return int(m.value)
             return m.value
         return None
 
@@ -214,6 +213,9 @@ class ColumnProfile:
         m = self.metrics.get("sum")
         if m is not None:
             return m.status
+        valid_m = self.metrics.get("valid_count")
+        if valid_m is not None and valid_m.status == MetricStatus.SAMPLED:
+            return MetricStatus.SAMPLED
         if self.type_str in ("int", "INTEGER"):
             if (
                 self.is_pure_int64

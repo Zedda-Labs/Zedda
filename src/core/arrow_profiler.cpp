@@ -866,6 +866,7 @@ DatasetProfile ArrowProfiler::finalize() {
     profile.num_rows = total_rows_;
     profile.num_cols = accs_.size();
     profile.scan_time_ms = 0;
+    profile.is_sampled = (rows_processed_ > 0 && rows_processed_ < total_rows_);
     profile.correlation_skipped = skip_correlation_;
 
     int64_t total_null_cells = 0;
@@ -1033,9 +1034,13 @@ DatasetProfile ArrowProfiler::finalize() {
             });
     }
 
+    const int64_t denom_rows = (rows_processed_ > 0) ? rows_processed_ : profile.num_rows;
+    const int64_t examined_cells = denom_rows * profile.num_cols;
     profile.total_cells = profile.num_rows * profile.num_cols;
     profile.total_null_cells = total_null_cells;
-    profile.overall_null_pct = (profile.total_cells > 0) ? (100.0 * static_cast<double>(total_null_cells) / profile.total_cells) : 0.0;
+    profile.overall_null_pct = (examined_cells > 0)
+        ? (100.0 * static_cast<double>(total_null_cells) / static_cast<double>(examined_cells))
+        : 0.0;
 
     // FIX C-L18: Release the O(N²) pair_accs_ memory now that correlations
     // have been computed. Previously 64 MB stayed allocated until ~ArrowProfiler.

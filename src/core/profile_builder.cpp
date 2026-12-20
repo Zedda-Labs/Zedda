@@ -188,6 +188,7 @@ struct ThreadResult {
     std::vector<HyperLogLog>       hlls;
     std::vector<ColumnPairAccumulator> pair_accs;
     int64_t rows_done = 0;
+    bool hit_sample_limit = false;
     bool success = false;  // ISS-002: tracks whether this thread completed without error
     std::string error_message;  // FIX PERF-4: human-readable reason on failure
 };
@@ -680,7 +681,17 @@ static void do_thread_work(
 
         ++result.rows_done;
         
-        if (max_rows > 0 && result.rows_done >= max_rows) break;
+        if (max_rows > 0 && result.rows_done >= max_rows) {
+            size_t check_pos = pos;
+            while (check_pos < static_cast<size_t>(byte_end) && check_pos < file_size
+                   && (file_data[check_pos] == '\r' || file_data[check_pos] == '\n')) {
+                ++check_pos;
+            }
+            if (check_pos < static_cast<size_t>(byte_end) && check_pos < file_size) {
+                result.hit_sample_limit = true;
+            }
+            break;
+        }
     }
 
     flush_corr_block();
@@ -880,9 +891,11 @@ DatasetProfile ProfileBuilder::build(bool is_sampled, int64_t sample_size, bool 
             fb_accs[i].type = ColumnType::UNKNOWN;
         }
         std::vector<HyperLogLog> fb_hlls(ncols);
+        bool fb_truncated = false;
         while (!fb_reader.done()) {
             fb_reader.read_chunk(fb_accs, &fb_hlls);
             if (is_sampled && sample_size > 0 && fb_reader.rows_read() >= sample_size) {
+                fb_truncated = !fb_reader.done();
                 break;
             }
         }
@@ -891,7 +904,7 @@ DatasetProfile ProfileBuilder::build(bool is_sampled, int64_t sample_size, bool 
         for (auto& acc : fb_accs) acc.finalize();
         auto t1_fb = std::chrono::high_resolution_clock::now();
         double fb_ms = std::chrono::duration<double, std::milli>(t1_fb - t0).count();
-        return assemble_base_profile(fb_accs, fb_hlls, fb_rows, fb_ms, is_sampled);
+        return assemble_base_profile(fb_accs, fb_hlls, fb_rows, fb_ms, is_sampled && fb_truncated);
     }
     bool has_embedded_newlines = false;
 
@@ -1169,9 +1182,17 @@ DatasetProfile ProfileBuilder::build(bool is_sampled, int64_t sample_size, bool 
 
     if (progress_cb_) progress_cb_(total_rows);
 
+    bool actually_sampled = false;
+    for (int t = 0; t < num_threads; ++t) {
+        if (results[t].hit_sample_limit) {
+            actually_sampled = true;
+            break;
+        }
+    }
+
     // ── Step 8: Assemble DatasetProfile ──────────────────────────
     DatasetProfile profile = assemble_base_profile(
-        final_accs, final_hlls, total_rows, thread_ms + merge_ms, is_sampled);
+        final_accs, final_hlls, total_rows, thread_ms + merge_ms, is_sampled && actually_sampled);
 
     // FIX PERF-1: Now that we know the actual column types (from finalized
     // accumulators), compute the real numeric column count and decide

@@ -154,16 +154,24 @@ class ParquetAdapter(InputAdapter):
                     method="parquet_footer",
                 )
 
-                if exact_min is not None and isinstance(exact_min, (int, float)):
+                if (
+                    exact_min is not None
+                    and isinstance(exact_min, (int, float))
+                    and not isinstance(exact_min, bool)
+                ):
                     metrics["min"] = Metric(
-                        value=float(exact_min),
+                        value=exact_min if isinstance(exact_min, int) else float(exact_min),
                         status=MetricStatus.EXACT,
                         coverage=coverage,
                         method="parquet_footer",
                     )
-                if exact_max is not None and isinstance(exact_max, (int, float)):
+                if (
+                    exact_max is not None
+                    and isinstance(exact_max, (int, float))
+                    and not isinstance(exact_max, bool)
+                ):
                     metrics["max"] = Metric(
-                        value=float(exact_max),
+                        value=exact_max if isinstance(exact_max, int) else float(exact_max),
                         status=MetricStatus.EXACT,
                         coverage=coverage,
                         method="parquet_footer",
