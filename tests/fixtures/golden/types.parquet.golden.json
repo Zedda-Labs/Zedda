@@ -16,19 +16,6 @@
         "sample_size": null,
         "parse_errors": 0,
         "unsupported_fields": []
-      },
-      "scan_time_ms": {
-        "value": 14.369199983775616,
-        "status": "EXACT",
-        "coverage": {
-          "rows_examined": 4,
-          "rows_total": 4
-        },
-        "method": "legacy",
-        "confidence": null,
-        "sample_size": null,
-        "parse_errors": 0,
-        "unsupported_fields": []
       }
     },
     "columns": [
@@ -89,7 +76,7 @@
             "unsupported_fields": []
           },
           "min": {
-            "value": 1.0,
+            "value": 1,
             "status": "EXACT",
             "coverage": {
               "rows_examined": 4,
@@ -102,7 +89,7 @@
             "unsupported_fields": []
           },
           "max": {
-            "value": 4.0,
+            "value": 4,
             "status": "EXACT",
             "coverage": {
               "rows_examined": 4,
@@ -290,7 +277,7 @@
             "unsupported_fields": []
           },
           "min_len": {
-            "value": 9223372036854775807,
+            "value": 0,
             "status": "EXACT",
             "coverage": {
               "rows_examined": 4,
@@ -316,7 +303,7 @@
             "unsupported_fields": []
           },
           "unique": {
-            "value": 0,
+            "value": 3,
             "status": "EXACT",
             "coverage": {
               "rows_examined": 4,
@@ -344,7 +331,7 @@
         },
         "top_values": [],
         "distinct_values": [],
-        "distinct_overflowed": false
+        "distinct_overflowed": true
       },
       {
         "name": "vals",
@@ -495,12 +482,12 @@
           }
         },
         "top_values": [
-          "1.100000",
-          "3.300000"
+          "1.1",
+          "3.3"
         ],
         "distinct_values": [
-          "1.100000",
-          "3.300000"
+          "1.1",
+          "3.3"
         ],
         "distinct_overflowed": false
       }
@@ -532,19 +519,6 @@
         "sample_size": null,
         "parse_errors": 0,
         "unsupported_fields": []
-      },
-      "scan_time_ms": {
-        "value": 5.286899860948324,
-        "status": "EXACT",
-        "coverage": {
-          "rows_examined": 4,
-          "rows_total": 4
-        },
-        "method": "legacy",
-        "confidence": null,
-        "sample_size": null,
-        "parse_errors": 0,
-        "unsupported_fields": []
       }
     },
     "columns": [
@@ -605,7 +579,7 @@
             "unsupported_fields": []
           },
           "min": {
-            "value": 1.0,
+            "value": 1,
             "status": "EXACT",
             "coverage": {
               "rows_examined": 4,
@@ -618,7 +592,7 @@
             "unsupported_fields": []
           },
           "max": {
-            "value": 4.0,
+            "value": 4,
             "status": "EXACT",
             "coverage": {
               "rows_examined": 4,
@@ -806,7 +780,7 @@
             "unsupported_fields": []
           },
           "min_len": {
-            "value": 9223372036854775807,
+            "value": 0,
             "status": "EXACT",
             "coverage": {
               "rows_examined": 4,
@@ -832,7 +806,7 @@
             "unsupported_fields": []
           },
           "unique": {
-            "value": 0,
+            "value": 3,
             "status": "EXACT",
             "coverage": {
               "rows_examined": 4,
@@ -860,7 +834,7 @@
         },
         "top_values": [],
         "distinct_values": [],
-        "distinct_overflowed": false
+        "distinct_overflowed": true
       },
       {
         "name": "vals",
@@ -1011,12 +985,12 @@
           }
         },
         "top_values": [
-          "1.100000",
-          "3.300000"
+          "1.1",
+          "3.3"
         ],
         "distinct_values": [
-          "1.100000",
-          "3.300000"
+          "1.1",
+          "3.3"
         ],
         "distinct_overflowed": false
       }

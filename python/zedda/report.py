@@ -208,21 +208,11 @@ def _render_warning_html(w: dict) -> str:
     col_name = _esc(w["column"])
     raw_msg = w["message"]
 
-    if w["category"] == "outlier":
-        import re
-
-        match = re.search(r"max\s+value\s+\((.*?)\)\s+is\s+(.*)", raw_msg)
-        if match:
-            val_part, text_part = match.groups()
-            msg = f"<code>{col_name}</code> &mdash; max {_esc('(' + val_part + ')')} is {_esc(text_part)}. outliers likely."
-        else:
-            msg = f"<code>{col_name}</code> &mdash; {_esc(raw_msg)}. outliers likely."
-    elif w["category"] == "null" or w["category"] == "target":
-        msg = f"<code>{col_name}</code> &mdash; {_esc(raw_msg)}."
-    elif w["category"] == "id":
-        msg = f"<code>{col_name}</code> &mdash; {_esc(raw_msg)}. looks like an ID / sequence column."
-    elif w["category"] == "constant":
-        msg = f"<code>{col_name}</code> &mdash; {_esc(raw_msg)}."
+    if w["category"] in ("id_like", "id_like_string", "id"):
+        suffix = (
+            "" if "id" in raw_msg.lower() else " Looks like an ID / sequence column."
+        )
+        msg = f"<code>{col_name}</code> &mdash; {_esc(raw_msg)}.{suffix}"
     else:
         msg = f"<code>{col_name}</code> &mdash; {_esc(raw_msg)}"
 
@@ -344,7 +334,7 @@ def _render_column_row(idx: int, col) -> str:
         f'          <td class="col-name">{_esc(col.name)}</td>\n'
         f'          <td class="col-type">{_esc(col.type_str)}</td>\n'
         f'          <td class="col-nulls" style="color:{null_color}">'
-        f"{_esc(f'{col.null_pct:.1f}%')}</td>\n"
+        f"{_esc(f'{col.null_pct:.1f}%' if getattr(col, 'null_pct', None) is not None else 'N/A')}</td>\n"
         f'          <td class="col-mean">{mean_str}</td>\n'
         f'          <td class="col-spark">{sparkline}</td>\n'
         f'          <td class="col-flag"><span class="pill" '

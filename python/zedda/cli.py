@@ -22,39 +22,6 @@ if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
         # Best-effort attempt to set UTF-8 encoding on Windows standard output; ignore if unsupported.
         pass
 
-# Custom help intercept for `zedda --help`
-if len(sys.argv) == 2 and sys.argv[1] == "--help":
-    # Fallback version if zedda hasn't been built or imported yet
-    try:
-        import zedda
-
-        v = zedda.__version__
-    except ImportError:
-        v = "0.4.9.1"
-
-    print(f"""ZEDDA v{v}
-Zero Effort Data Analysis
-
-Usage: zedda COMMAND [ARGS]...
-
-
-Commands:
-  profile    Generate EDA report.
-  scan       Fast dataset scan.
-  compare    Compare datasets.
-  fix        Generate fix suggestions.
-  ask        AI dataset Q&A.
-  ml-ready   Check ML readiness.
-  warnings   Show data quality issues.
-  clean      Clean dataset safely.
-  merge      Merge datasets.
-  report     Export HTML report.
-  validate   Validate data contract rules (CI/CD).
-
-Type:
-  zedda <command> --help""")
-    sys.exit(0)
-
 import typer
 from rich.console import Console
 from rich.panel import Panel
@@ -206,7 +173,8 @@ def run(
 
     # Save HTML report
     if out:
-        _save_html(result, out)
+        if not _save_html(result, out):
+            raise typer.Exit(1)
         file_uri = Path(out).resolve().as_uri()
         console.print(
             f"\n[green]Report saved:[/green] [link={file_uri}]{out}[/link] (Ctrl/Cmd + Click to open)"
@@ -696,8 +664,8 @@ def _add_ai_insights(result) -> None:
         console.print(f"[yellow]AI insights unavailable:[/yellow] {error_msg}")
 
 
-def _save_html(result, out_path: str) -> None:
-    """Save HTML report to file atomically."""
+def _save_html(result, out_path: str) -> bool:
+    """Save HTML report to file atomically. Returns True on success."""
     try:
         from zedda._format import atomic_write_text
         from zedda.report import render_html
@@ -708,12 +676,14 @@ def _save_html(result, out_path: str) -> None:
             console.print(
                 f"[red]Error:[/red] Output directory does not exist: {out_dir}"
             )
-            return
+            return False
 
         html = render_html(result)
         atomic_write_text(out_path, html)
+        return True
     except Exception as e:
         console.print(f"[yellow]HTML export unavailable:[/yellow] {e}")
+        return False
 
 
 # ─────────────────────────────────────────────────────────────────

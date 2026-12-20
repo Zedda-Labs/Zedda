@@ -431,6 +431,63 @@ static void test_small_int_correlations_and_binary() {
     printf("PASS\n");
 }
 
+static void test_dictionary_categorical_and_datetime_and_sampled_nulls() {
+    printf("  test_dictionary_categorical_and_datetime_and_sampled_nulls ... ");
+
+    // Build dictionary string schema ("i" indices -> "u" dictionary values) + timestamp ("tsn:UTC") + nullable int
+    ArrowSchema dict_val_schema{"u", nullptr, nullptr, 0, 0, nullptr, nullptr, dummy_release_schema, nullptr};
+    ArrowSchema col_cat{"i", "cat", nullptr, 0, 0, nullptr, &dict_val_schema, dummy_release_schema, nullptr};
+    ArrowSchema col_dt{"tsn:UTC", "dt", nullptr, 0, 0, nullptr, nullptr, dummy_release_schema, nullptr};
+    ArrowSchema col_num{"l", "val", nullptr, 0, 0, nullptr, nullptr, dummy_release_schema, nullptr};
+    ArrowSchema* child_ptrs[3] = {&col_cat, &col_dt, &col_num};
+    ArrowSchema root_s{"+s", "root", nullptr, 0, 3, child_ptrs, nullptr, dummy_release_schema, nullptr};
+
+    // Dictionary values: ["red", "green", "blue"]
+    int32_t dict_offsets[4] = {0, 3, 8, 12};
+    const char dict_bytes[] = "redgreenblue";
+    const void* dict_bufs[3] = {nullptr, dict_offsets, dict_bytes};
+    ArrowArray dict_arr{3, 0, 0, 3, 0, dict_bufs, nullptr, nullptr, dummy_release_array, nullptr};
+
+    // 4 sampled rows out of 100 total_rows; col_num has 2 nulls (50% in sample)
+    int32_t cat_idx[4] = {0, 1, 2, 0};
+    int64_t dt_vals[4] = {1704067200000000000LL, 1704153600000000000LL, 1704240000000000000LL, 1704067200000000000LL};
+    uint8_t num_valid[1] = {0x03}; // rows 0,1 valid; rows 2,3 null
+    int64_t num_vals[4] = {10, 20, 0, 0};
+
+    const void* c0_bufs[2] = {nullptr, cat_idx};
+    const void* c1_bufs[2] = {nullptr, dt_vals};
+    const void* c2_bufs[2] = {num_valid, num_vals};
+    ArrowArray arr_children[3] = {
+        {4, 0, 0, 2, 0, c0_bufs, nullptr, &dict_arr, dummy_release_array, nullptr},
+        {4, 0, 0, 2, 0, c1_bufs, nullptr, nullptr, dummy_release_array, nullptr},
+        {4, 2, 0, 2, 0, c2_bufs, nullptr, nullptr, dummy_release_array, nullptr},
+    };
+    ArrowArray* arr_ptrs[3] = {&arr_children[0], &arr_children[1], &arr_children[2]};
+    const void* root_buf[1] = {nullptr};
+    ArrowArray root_a{4, 0, 0, 1, 3, root_buf, arr_ptrs, nullptr, dummy_release_array, nullptr};
+
+    zedda::ArrowProfiler profiler("sampled.parquet", 100, false);
+    profiler.consume_batch(reinterpret_cast<uintptr_t>(&root_s), reinterpret_cast<uintptr_t>(&root_a));
+    auto res = profiler.finalize();
+
+    // Dictionary categorical resolves to string, not int
+    require_ap(res.columns[0].type_str == "str", "Expected dict col type_str == str");
+    require_ap(res.columns[0].unique_exact == 3, "Expected dict col unique_exact == 3");
+    require_ap(res.columns[0].min_str_len == 3 && res.columns[0].max_str_len == 5, "Expected dict col str lens");
+
+    // DATETIME resolves distinct timestamps (not 0) and doesn't leak INT64_MAX min_str_len
+    require_ap(res.columns[1].type_str == "datetime", "Expected datetime type_str");
+    require_ap(res.columns[1].unique_exact == 3, "Expected datetime unique_exact == 3");
+    require_ap(res.columns[1].min_str_len == 0, "Expected datetime min_str_len == 0 (not INT64_MAX)");
+
+    // Sampled overall_null_pct divides over examined cells (2 / (4 * 3) = 16.67%), not total_rows (100 * 3)
+    require_ap(res.is_sampled, "Expected is_sampled == true");
+    require_ap(res.overall_null_pct > 15.0 && res.overall_null_pct < 18.0,
+               "Expected overall_null_pct over examined sample rows (~16.67%)");
+
+    printf("PASS\n");
+}
+
 int main() {
     printf("test_arrow_profiler:\n");
     test_column_count_mismatch_throws();
@@ -444,6 +501,7 @@ int main() {
     test_integer_cardinality_cap_and_memory_bounded();
     test_wide_correlate_flag();
     test_small_int_correlations_and_binary();
+    test_dictionary_categorical_and_datetime_and_sampled_nulls();
     printf("All arrow_profiler tests passed.\n");
     return 0;
 }
