@@ -138,18 +138,30 @@ def apply_fixes_to_dataframe(df: Any, p: Any) -> Any:
                     .clip(upper=upper)
                 )
 
-    # Apply ID column drops
-    id_cols = [
-        col.name for col in p.columns if col.type_str == "int" and col.unique_pct > 95
-    ]
-    if id_cols:
-        df = df.drop(columns=id_cols, errors="ignore")
-
-    # Apply encoding fixes
+    # Apply ID integer and clean constant drops
+    drop_cols: list[str] = []
     for col in p.columns:
-        if col.type_str in ("str", "unknown") and col.unique_approx > 50:
-            if col.name in df.columns:
-                df[col.name] = pd.Categorical(df[col.name]).codes
+        if col.name not in df.columns:
+            continue
+        unique_pct = float(getattr(col, "unique_pct", 0.0) or 0.0)
+        is_const = bool(getattr(col, "is_constant", False))
+        null_pct = float(getattr(col, "null_pct", 0.0) or 0.0)
+        if (
+            col.type_str == "int" and unique_pct > 95 and not is_outlier_column(col)
+        ) or (is_const and null_pct <= 1.0):
+            drop_cols.append(col.name)
+    if drop_cols:
+        df = df.drop(columns=drop_cols, errors="ignore")
+
+    # Apply encoding fixes for high-cardinality string columns
+    for col in p.columns:
+        if (
+            col.type_str in ("str", "unknown")
+            and col.name in df.columns
+            and col.unique_approx is not None
+            and col.unique_approx > 50
+        ):
+            df[col.name] = pd.Categorical(df[col.name]).codes
 
     return df
 
@@ -279,6 +291,13 @@ def fix(
                 expand=False,
             )
         )
+        if apply:
+            try:
+                from ._resolve import load_dataframe
+
+                return load_dataframe(path)
+            except Exception:
+                return None
         return None
 
     n_issues = len(all_fixes)
