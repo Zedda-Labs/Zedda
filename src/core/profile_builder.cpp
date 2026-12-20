@@ -78,6 +78,45 @@ static void parse_fields_sv(
     bool        field_was_quoted = false;
     bool        has_escape = false;
 
+    const char* close_quote_ptr = nullptr;
+    auto push_field = [&](const char* field_end) {
+        size_t flen = static_cast<size_t>(field_end - field_start);
+        if (field_was_quoted && close_quote_ptr != nullptr && close_quote_ptr + 1 < field_end) {
+            size_t start_idx = arena.size();
+            for (const char* q = field_start; q < field_end; ++q) {
+                if (q == close_quote_ptr) continue;
+                if (has_escape && escape != '\0' && *q == escape && q + 1 < close_quote_ptr) {
+                    arena.push_back(*++q);
+                } else if (has_escape && *q == quote && q + 1 < close_quote_ptr && *(q + 1) == quote) {
+                    arena.push_back(quote);
+                    ++q;
+                } else {
+                    arena.push_back(*q);
+                }
+            }
+            fields.emplace_back(arena.data() + start_idx, arena.size() - start_idx);
+            return;
+        }
+        if (field_was_quoted && flen > 0 && field_start[flen - 1] == quote) --flen;
+        if (has_escape) {
+            size_t start_idx = arena.size();
+            for (size_t i = 0; i < flen; ++i) {
+                char ch = field_start[i];
+                if (escape != '\0' && ch == escape && i + 1 < flen) {
+                    arena.push_back(field_start[++i]);
+                } else if (ch == quote && i + 1 < flen && field_start[i + 1] == quote) {
+                    arena.push_back(quote);
+                    ++i;
+                } else {
+                    arena.push_back(ch);
+                }
+            }
+            fields.emplace_back(arena.data() + start_idx, arena.size() - start_idx);
+        } else {
+            fields.emplace_back(field_start, flen);
+        }
+    };
+
     while (p < end) {
         if (!in_q) {
             size_t curr_pos = static_cast<size_t>(p - line);
@@ -97,6 +136,7 @@ static void parse_fields_sv(
                 has_escape = true;
             } else if (c == quote) {
                 in_q = false;
+                close_quote_ptr = p;
             }
         } else {
             if (c == quote) {
@@ -104,57 +144,21 @@ static void parse_fields_sv(
                     in_q = true;
                     field_was_quoted = true;
                     field_start = p + 1;   // skip opening quote
+                    close_quote_ptr = nullptr;
                 }
                 // Treat mid-field quotes in unquoted fields as literal characters.
             } else if (c == delim) {
-                size_t flen = static_cast<size_t>(p - field_start);
-                if (field_was_quoted && flen > 0 && field_start[flen - 1] == quote) --flen;
-                if (has_escape) {
-                    size_t start_idx = arena.size();
-                    for (size_t i = 0; i < flen; ++i) {
-                        char ch = field_start[i];
-                        if (escape != '\0' && ch == escape && i + 1 < flen) {
-                            arena.push_back(field_start[++i]);
-                        } else if (ch == quote && i + 1 < flen && field_start[i + 1] == quote) {
-                            arena.push_back(quote);
-                            ++i;
-                        } else {
-                            arena.push_back(ch);
-                        }
-                    }
-                    size_t unescaped_len = arena.size() - start_idx;
-                    fields.emplace_back(arena.data() + start_idx, unescaped_len);
-                } else {
-                    fields.emplace_back(field_start, flen);
-                }
+                push_field(p);
                 field_start = p + 1;
                 field_was_quoted = false;
+                close_quote_ptr = nullptr;
                 has_escape = false;
             }
         }
         ++p;
     }
     // Last field
-    size_t flen = static_cast<size_t>(end - field_start);
-    if (field_was_quoted && flen > 0 && field_start[flen - 1] == quote) --flen;
-    if (has_escape) {
-        size_t start_idx = arena.size();
-        for (size_t i = 0; i < flen; ++i) {
-            char ch = field_start[i];
-            if (escape != '\0' && ch == escape && i + 1 < flen) {
-                arena.push_back(field_start[++i]);
-            } else if (ch == quote && i + 1 < flen && field_start[i + 1] == quote) {
-                arena.push_back(quote);
-                ++i;
-            } else {
-                arena.push_back(ch);
-            }
-        }
-        size_t unescaped_len = arena.size() - start_idx;
-        fields.emplace_back(arena.data() + start_idx, unescaped_len);
-    } else {
-        fields.emplace_back(field_start, flen);
-    }
+    push_field(end);
 }
 
 // Overload taking delimiter, quote, and escape characters.

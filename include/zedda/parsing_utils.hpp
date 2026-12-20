@@ -233,6 +233,26 @@ static inline bool fast_is_null(const char* s, size_t len) {
     }
 }
 
+static inline bool fast_looks_like_datetime(const char* s, size_t len) {
+    if (len < 8 || len > 64) return false;
+    bool has_date_sep = false;
+    bool has_time_sep = false;
+    int  digits = 0;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c >= '0' && c <= '9') {
+            ++digits;
+        } else if (c == '-' || c == '/') {
+            has_date_sep = true;
+        } else if (c == ':' || c == 'T' || c == 'Z' || c == '+' || c == '.' || c == ' ') {
+            if (c == ':' || c == 'T') has_time_sep = true;
+        } else {
+            return false;
+        }
+    }
+    return has_date_sep && digits >= 6 && (has_time_sep || digits >= 6);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  fast_detect_type — infer ColumnType from char* (no alloc)
 // ─────────────────────────────────────────────────────────────────────────────

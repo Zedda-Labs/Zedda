@@ -599,7 +599,18 @@ bool CsvStreamReader::parse_line_sv(std::string_view                line,
                 pos = (qpos < len) ? qpos + 1 : qpos;
             }
 
-            // After closing quote: expect delimiter or end-of-line
+            // After closing quote: consume any trailing unquoted chars up to
+            // next delimiter/EOL (matching Python csv.reader liberal behavior)
+            // instead of aborting the rest of the row.
+            if (pos < len && data[pos] != delim) {
+                size_t extra_start = pos;
+                size_t next_delim = scanner_fn_(data, len, pos, delim, delim);
+                std::string combined(fields.back());
+                combined.append(data + extra_start, next_delim - extra_start);
+                fields_storage_.push_back(std::move(combined));
+                fields.back() = std::string_view(fields_storage_.back());
+                pos = next_delim;
+            }
             if (pos < len && data[pos] == delim) {
                 ++pos;  // consume delimiter and continue to next field
                 // If delimiter is at the very end, we'll push empty field at bottom
@@ -676,11 +687,8 @@ ColumnType CsvStreamReader::detect_type_sv(std::string_view sv) {
     double dummy;
     if (fast_atod(s, len, dummy)) return ColumnType::FLOAT;
 
-    // Datetime heuristic
-    bool has_date_sep = (sv.find('-') != sv.npos || sv.find('/') != sv.npos);
-    bool has_time_sep = (sv.find(':') != sv.npos || sv.find('T') != sv.npos);
-    if (has_date_sep && len >= 8) return ColumnType::DATETIME;
-    if (has_date_sep && has_time_sep) return ColumnType::DATETIME;
+    // Datetime heuristic (avoids false positives on English hyphenated words)
+    if (fast_looks_like_datetime(s, len)) return ColumnType::DATETIME;
 
     return ColumnType::STRING;
 }
@@ -886,10 +894,7 @@ ColumnType CsvStreamReader::detect_type(const std::string& s) {
     if (is_int) return ColumnType::INTEGER;
     double dummy;
     if (fast_atod(s.data(), s.size(), dummy)) return ColumnType::FLOAT;
-    bool has_date_sep = (s.find('-') != std::string::npos || s.find('/') != std::string::npos);
-    bool has_time_sep = (s.find(':') != std::string::npos || s.find('T') != std::string::npos);
-    if (has_date_sep && s.size() >= 8) return ColumnType::DATETIME;
-    if (has_date_sep && has_time_sep)  return ColumnType::DATETIME;
+    if (fast_looks_like_datetime(s.data(), s.size())) return ColumnType::DATETIME;
     return ColumnType::STRING;
 }
 
