@@ -224,18 +224,44 @@ def merge(
     # ── Profile each file ───────────────────────────────────────
     profiles = []
     dataframes = []
-    file_names = []
+    file_names: list[str] = []
 
-    for file_path in paths:
+    def _raw_label(fp: Any, idx: int) -> str:
+        return Path(fp).name if isinstance(fp, (str, Path)) else f"df_{idx}"
+
+    # Precompute collision-aware display names for path inputs sharing a basename
+    base_counts: dict[str, int] = {}
+    for idx, fp in enumerate(paths):
+        lbl = _raw_label(fp, idx)
+        base_counts[lbl] = base_counts.get(lbl, 0) + 1
+
+    def _display_label(fp: Any, idx: int) -> str:
+        lbl = _raw_label(fp, idx)
+        if isinstance(fp, (str, Path)) and base_counts.get(lbl, 0) > 1:
+            p_obj = Path(fp)
+            parent = p_obj.parent.name
+            candidate = f"{parent}/{p_obj.name}" if parent else str(p_obj)
+            # Fall back to full path if parent/name also collides
+            same_cand = sum(
+                1
+                for other in paths
+                if isinstance(other, (str, Path))
+                and (
+                    f"{Path(other).parent.name}/{Path(other).name}"
+                    if Path(other).parent.name
+                    else str(other)
+                )
+                == candidate
+            )
+            return str(p_obj) if same_cand > 1 else candidate
+        return lbl
+
+    for src_idx, file_path in enumerate(paths):
+        name = _display_label(file_path, len(file_names))
         try:
             try:
                 p = scan(file_path, sample_size=sample_size)
             except Exception as e:
-                name = (
-                    Path(file_path).name
-                    if isinstance(file_path, (str, Path))
-                    else f"df_{len(file_names)}"
-                )
                 if strict:
                     raise ZeddaError(f"Failed to scan input '{name}': {e}") from e
                 _console.print(
@@ -246,11 +272,6 @@ def merge(
             profiles.append(p)
             from ._resolve import load_dataframe
 
-            name = (
-                Path(file_path).name
-                if isinstance(file_path, (str, Path))
-                else f"df_{len(file_names)}"
-            )
             file_names.append(name)
 
             df = load_dataframe(file_path)
@@ -339,8 +360,9 @@ def merge(
         for i, df in enumerate(dataframes):
             try:
                 sub = df[common_cols].drop_duplicates()
-                # Use a string category or directly assign to avoid SettingWithCopyWarning
-                sub = sub.assign(_zedda_file_name=file_names[i])
+                # Track exact dataset index rather than display name so
+                # equal labels never collide during overlap attribution.
+                sub = sub.assign(_zedda_file_idx=i)
                 unified_dfs.append(sub)
             except Exception as e:
                 _console.print(
@@ -357,34 +379,38 @@ def merge(
             if not dupes.empty:
                 from collections import defaultdict
 
-                overlap_counts = defaultdict(int)
+                overlap_counts: dict[tuple[int, int], int] = defaultdict(int)
 
-                # Group by the common columns and get the list of files for each duplicate
+                # Group by the common columns and get the list of dataset indices
                 grouped = dupes.groupby(common_cols, dropna=False)[
-                    "_zedda_file_name"
+                    "_zedda_file_idx"
                 ].apply(list)
 
-                for file_list in grouped:
-                    # Sort to preserve the original i < j order
-                    sorted_files = sorted(file_list, key=lambda x: file_names.index(x))
-                    for i in range(len(sorted_files)):
-                        for j in range(i + 1, len(sorted_files)):
-                            overlap_counts[(sorted_files[i], sorted_files[j])] += 1
+                for idx_list in grouped:
+                    sorted_idxs = sorted(set(idx_list))
+                    for a in range(len(sorted_idxs)):
+                        for b in range(a + 1, len(sorted_idxs)):
+                            overlap_counts[(sorted_idxs[a], sorted_idxs[b])] += 1
 
                 # Print in the original i < j order
                 for i in range(len(file_names)):
                     for j in range(i + 1, len(file_names)):
-                        f1, f2 = file_names[i], file_names[j]
-                        count = overlap_counts.get((f1, f2), 0)
+                        count = overlap_counts.get((i, j), 0)
                         if count > 0:
+                            f1, f2 = file_names[i], file_names[j]
                             _console.print(
                                 f"  [yellow]{warn_sym}[/yellow]  {count} duplicate rows found "
                                 f"between {f1} and {f2}"
                             )
-                            _console.print(
-                                f"     [dim]Keeping first occurrence, removing from "
-                                f"{f2}.[/dim]"
-                            )
+                            if dedup:
+                                _console.print(
+                                    f"     [dim]Keeping first occurrence, removing from "
+                                    f"{f2}.[/dim]"
+                                )
+                            else:
+                                _console.print(
+                                    "     [dim]Keeping all occurrences (dedup=False).[/dim]"
+                                )
                             total_dupes_removed += count
 
     if total_dupes_removed == 0:
@@ -476,28 +502,9 @@ def merge(
 
     # ── Save output ─────────────────────────────────────────────
     if output:
-        out_ext = Path(output).suffix.lower()
-        # FIX BUG-24: Use correct writer for .arrow and .feather formats.
-        if out_ext == ".arrow":
-            import pyarrow as pa
-            import pyarrow.ipc as ipc
+        from ._resolve import save_dataframe
 
-            table = pa.Table.from_pandas(combined, preserve_index=False)
-            with (
-                pa.OSFile(str(output), "wb") as sink,
-                ipc.new_file(sink, table.schema) as writer,
-            ):
-                writer.write_table(table)
-        elif out_ext == ".feather":
-            import pyarrow as pa
-            import pyarrow.feather as feather
-
-            table = pa.Table.from_pandas(combined, preserve_index=False)
-            feather.write_feather(table, str(output))
-        elif out_ext == ".parquet":
-            combined.to_parquet(output, index=False)
-        else:
-            combined.to_csv(output, index=False)
+        save_dataframe(combined, output)
 
         _console.print("[bold]Output[/bold]")
         _console.print(
