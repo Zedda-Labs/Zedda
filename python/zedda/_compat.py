@@ -190,6 +190,7 @@ def legacy_to_profile_result(
             ),
             null_count_val=int(null_c),
             mean_str_len_val=float(getattr(c, "mean_str_len", 0.0)),
+            total_count_val=int(total_c),
         )
         cols.append(cp)
 

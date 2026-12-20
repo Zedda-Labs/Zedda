@@ -21,6 +21,13 @@ import time as _time
 from html import escape as _html_escape
 from pathlib import Path
 
+from ._constants import (
+    DISPLAY_HIGH_NULL_PCT,
+    ID_UNIQUE_PCT,
+    is_int_type,
+    is_numeric_type,
+)
+
 
 # ─────────────────────────────────────────────────────────────────
 #  SEC-P05: XSS Prevention — single escape helper used EVERYWHERE
@@ -118,7 +125,7 @@ def _sparkline_svg(col, color: str) -> str:
     min_h = 1.5
 
     hist_bins = list(getattr(col, "histogram_bins", []))
-    if col.type_str in ("int", "float") and hist_bins and any(hist_bins):
+    if is_numeric_type(col.type_str) and hist_bins and any(hist_bins):
         heights = []
         max_b = max(hist_bins) or 1
         for b in hist_bins:
@@ -154,7 +161,7 @@ def _sparkline_svg(col, color: str) -> str:
 def _col_flag(col) -> tuple:
     """Classify a column and return (label, text_color, bg_color, sparkline_color)."""
     # High null
-    if (col.null_pct or 0.0) > 20:
+    if (col.null_pct or 0.0) > DISPLAY_HIGH_NULL_PCT:
         return ("high null", "#922323", "#FBE9E9", "#922323")
     # Constant
     if col.is_constant:
@@ -163,13 +170,13 @@ def _col_flag(col) -> tuple:
     if (
         col.unique_approx is not None
         and col.unique_approx <= 3
-        and col.type_str == "int"
+        and is_int_type(col.type_str)
         and col.val_min == 0
         and col.val_max == 1
     ):
         return ("ml target", "#2E5A0D", "#EBF4E0", "#2E5A0D")
     # ID / sequence column
-    if col.type_str == "int" and (col.unique_pct or 0.0) > 95:
+    if is_int_type(col.type_str) and (col.unique_pct or 0.0) > ID_UNIQUE_PCT:
         return ("id col", "#15497F", "#E8F1FA", "#15497F")
     # Outlier
     # FIX BUG-28: Use the centralized is_outlier_column() function.
@@ -265,11 +272,11 @@ _CHEVRON_SVG = (
 def _render_column_row(idx: int, col) -> str:
     """Render a column as a table row + hidden detail row."""
     flag_label, flag_color, flag_bg, spark_color = _col_flag(col)
-    is_numeric = col.type_str in ("int", "float")
+    is_numeric = is_numeric_type(col.type_str)
 
     # Null color
     null_pct_val = col.null_pct if col.null_pct is not None else 0.0
-    null_color = "#922323" if null_pct_val > 20 else "#6B6A65"
+    null_color = "#922323" if null_pct_val > DISPLAY_HIGH_NULL_PCT else "#6B6A65"
 
     # Mean display
     if is_numeric:
@@ -282,7 +289,7 @@ def _render_column_row(idx: int, col) -> str:
 
     # Detail grid values
     if is_numeric:
-        is_int = col.type_str == "int"
+        is_int = is_int_type(col.type_str)
         min_str = (
             _esc(_fmt(col.val_min, is_int)) if col.val_min is not None else "&mdash;"
         )

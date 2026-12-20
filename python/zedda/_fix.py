@@ -13,6 +13,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from ._constants import (
+    HIGH_CARDINALITY_UNIQUE_APPROX,
+    ID_UNIQUE_PCT,
+    NULL_HIGH_PCT,
+    is_int_type,
+    is_numeric_type,
+    is_text_or_unknown_type,
+)
 from ._warnings import is_outlier_column, detect_column_issues, get_fix_action
 from ._format import safe_col_name
 
@@ -117,15 +125,15 @@ def apply_fixes_to_dataframe(df: Any, p: Any) -> Any:
     # Apply null fixes
     for col in p.columns:
         if col.null_pct > 1 and col.name in df.columns:
-            if col.null_pct > 50:
+            if col.null_pct > NULL_HIGH_PCT:
                 df = df.drop(columns=[col.name], errors="ignore")
-            elif col.type_str in ("int", "float"):
+            elif is_numeric_type(col.type_str):
                 coerced = pd.to_numeric(df[col.name], errors="coerce")
                 median_val = coerced.median()
                 df[col.name] = (
                     coerced.fillna(median_val) if pd.notna(median_val) else coerced
                 )
-            elif col.type_str in ("str", "unknown"):
+            elif is_text_or_unknown_type(col.type_str):
                 m = df[col.name].mode()
                 if not m.empty:
                     df[col.name] = df[col.name].fillna(m[0]).infer_objects()
@@ -154,7 +162,9 @@ def apply_fixes_to_dataframe(df: Any, p: Any) -> Any:
         is_const = bool(getattr(col, "is_constant", False))
         null_pct = float(getattr(col, "null_pct", 0.0) or 0.0)
         if (
-            col.type_str == "int" and unique_pct > 95 and not is_outlier_column(col)
+            is_int_type(col.type_str)
+            and unique_pct > ID_UNIQUE_PCT
+            and not is_outlier_column(col)
         ) or (is_const and null_pct <= 1.0):
             drop_cols.append(col.name)
     if drop_cols:
@@ -163,10 +173,10 @@ def apply_fixes_to_dataframe(df: Any, p: Any) -> Any:
     # Apply encoding fixes for high-cardinality string columns (impute missing first)
     for col in p.columns:
         if (
-            col.type_str in ("str", "unknown")
+            is_text_or_unknown_type(col.type_str)
             and col.name in df.columns
             and col.unique_approx is not None
-            and col.unique_approx > 50
+            and col.unique_approx > HIGH_CARDINALITY_UNIQUE_APPROX
         ):
             if df[col.name].isna().any():
                 m = df[col.name].mode()

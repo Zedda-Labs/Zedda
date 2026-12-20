@@ -11,7 +11,13 @@ import math
 from pathlib import Path
 from typing import Any
 
-from ._constants import sampled_info_get as _sampled_info_get
+from ._constants import (
+    DISPLAY_HIGH_NULL_PCT,
+    NULL_IMPUTE_PCT,
+    is_int_type,
+    is_numeric_type,
+    sampled_info_get as _sampled_info_get,
+)
 from ._format import (
     format_num as _format_num,
     format_ci as _format_ci,
@@ -275,8 +281,12 @@ def _print_report(p: Any) -> None:
 
     _quality_score_display(p, _console)
 
-    numeric_cols = [c for c in p.columns if c.type_str in ("int", "float", "bool")]
-    cat_cols = [c for c in p.columns if c.type_str not in ("int", "float", "bool")]
+    numeric_cols = [
+        c for c in p.columns if is_numeric_type(c.type_str, include_bool=True)
+    ]
+    cat_cols = [
+        c for c in p.columns if not is_numeric_type(c.type_str, include_bool=True)
+    ]
 
     truncated_names = []
 
@@ -304,14 +314,14 @@ def _print_report(p: Any) -> None:
 
         for col in numeric_cols:
             null_cell = Text(f"{col.null_pct:.1f}%")
-            if col.null_pct > 20:
+            if col.null_pct > DISPLAY_HIGH_NULL_PCT:
                 null_cell.stylize("bold red")
-            elif col.null_pct > 5:
+            elif col.null_pct > NULL_IMPUTE_PCT:
                 null_cell.stylize("yellow")
             else:
                 null_cell.stylize("green")
 
-            is_int = col.type_str == "int"
+            is_int = is_int_type(col.type_str)
             mean_str = _format_num(col.mean, False) if col.mean is not None else "-"
             if p.is_sampled and col.non_null_count > 1 and col.stddev is not None:
                 stderr = 1.96 * col.stddev / math.sqrt(col.non_null_count)

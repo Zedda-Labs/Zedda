@@ -28,6 +28,15 @@ from pathlib import Path
 import time
 from typing import Any
 
+from ._constants import (
+    HIGH_CARDINALITY_UNIQUE_APPROX,
+    ID_UNIQUE_PCT,
+    NULL_IMPUTE_PCT,
+    STR_ID_UNIQUE_PCT,
+    is_int_type,
+    is_numeric_type,
+    is_text_or_unknown_type,
+)
 from ._errors import ZeddaError
 from ._models import (
     CleanExecution,
@@ -117,8 +126,8 @@ def apply_cleaning_fixes(
             continue
 
         # Moderate nulls -> impute
-        if null_count > 0 and col.null_pct > 5:
-            if col.type_str in ("int", "float"):
+        if null_count > 0 and col.null_pct > NULL_IMPUTE_PCT:
+            if is_numeric_type(col.type_str):
                 coerced = pd.to_numeric(col_data, errors="coerce")
                 coerced_count = max(0, int(coerced.isnull().sum() - null_count))
                 fill_val = coerced.median()
@@ -155,8 +164,8 @@ def apply_cleaning_fixes(
 
         # ID-like integer -> drop (exclude outlier columns matching warnings)
         if (
-            col.type_str == "int"
-            and col.unique_pct > 95
+            is_int_type(col.type_str)
+            and col.unique_pct > ID_UNIQUE_PCT
             and getattr(col, "total_count", 0) > 10
             and not is_outlier_column(col)
         ):
@@ -172,7 +181,7 @@ def apply_cleaning_fixes(
             continue
 
         # ID-like string -> drop (matches collect_warnings/clean)
-        if col.type_str in ("str", "unknown") and col.unique_pct > 80:
+        if is_text_or_unknown_type(col.type_str) and col.unique_pct > STR_ID_UNIQUE_PCT:
             df = df.drop(columns=[col_name], errors="ignore")
             dropped_cols.append(col_name)
             audit_actions.append(
@@ -186,9 +195,9 @@ def apply_cleaning_fixes(
 
         # High cardinality string -> label encode
         if (
-            col.type_str in ("str", "unknown")
+            is_text_or_unknown_type(col.type_str)
             and col.unique_approx is not None
-            and col.unique_approx > 50
+            and col.unique_approx > HIGH_CARDINALITY_UNIQUE_APPROX
         ):
             df[col_name] = pd.Categorical(df[col_name]).codes
             audit_actions.append(

@@ -19,6 +19,16 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
+from ._constants import (
+    HIGH_CARDINALITY_UNIQUE_APPROX,
+    ID_UNIQUE_PCT,
+    NULL_HIGH_PCT,
+    NULL_IMPUTE_PCT,
+    STR_ID_UNIQUE_PCT,
+    is_int_type,
+    is_numeric_type,
+    is_text_or_unknown_type,
+)
 from ._models import Change, CleaningPlan
 
 # ── Null-token set: must stay in sync with C++ fast_is_null in parsing_utils.hpp ──
@@ -43,29 +53,29 @@ def generate_plan(p: Any) -> CleaningPlan:
         is_constant = getattr(col, "is_constant", False)
 
         # High nulls -> drop (all column types, matching collect_warnings/clean)
-        if null_pct > 50:
+        if null_pct > NULL_HIGH_PCT:
             changes.append(
                 Change(
                     column=col_name,
                     operation="drop",
-                    rationale=f"High null rate: {null_pct:.1f}% > 50%",
+                    rationale=f"High null rate: {null_pct:.1f}% > {int(NULL_HIGH_PCT)}%",
                     reversible=False,
                 )
             )
             continue
 
         # Moderate nulls -> impute (aligned with collect_warnings / clean > 5%)
-        if null_pct > 5:
+        if null_pct > NULL_IMPUTE_PCT:
             method_desc = (
                 "median for numeric"
-                if type_str in ("int", "float")
+                if is_numeric_type(type_str)
                 else "mode for categorical"
             )
             changes.append(
                 Change(
                     column=col_name,
                     operation="impute",
-                    rationale=f"Null rate: {null_pct:.1f}% > 5% ({method_desc})",
+                    rationale=f"Null rate: {null_pct:.1f}% > {int(NULL_IMPUTE_PCT)}% ({method_desc})",
                     reversible=True,
                 )
             )
@@ -74,8 +84,8 @@ def generate_plan(p: Any) -> CleaningPlan:
 
         # ID-like integer -> drop
         if (
-            type_str == "int"
-            and unique_pct > 95
+            is_int_type(type_str)
+            and unique_pct > ID_UNIQUE_PCT
             and getattr(col, "total_count", 0) > 10
             and not is_outlier
         ):
@@ -83,7 +93,7 @@ def generate_plan(p: Any) -> CleaningPlan:
                 Change(
                     column=col_name,
                     operation="drop",
-                    rationale=f"ID-like integer column: {unique_pct:.1f}% unique > 95%",
+                    rationale=f"ID-like integer column: {unique_pct:.1f}% unique > {int(ID_UNIQUE_PCT)}%",
                     reversible=False,
                 )
             )
@@ -91,15 +101,15 @@ def generate_plan(p: Any) -> CleaningPlan:
 
         # ID-like string -> drop (matches collect_warnings/clean)
         if (
-            type_str in ("str", "unknown")
-            and unique_pct > 80
+            is_text_or_unknown_type(type_str)
+            and unique_pct > STR_ID_UNIQUE_PCT
             and getattr(col, "total_count", 0) > 10
         ):
             changes.append(
                 Change(
                     column=col_name,
                     operation="drop",
-                    rationale=f"ID-like string column: {unique_pct:.1f}% unique > 80%",
+                    rationale=f"ID-like string column: {unique_pct:.1f}% unique > {int(STR_ID_UNIQUE_PCT)}%",
                     reversible=False,
                 )
             )
@@ -107,22 +117,22 @@ def generate_plan(p: Any) -> CleaningPlan:
 
         # High cardinality string -> encode
         if (
-            type_str in ("str", "unknown")
+            is_text_or_unknown_type(type_str)
             and unique_approx is not None
-            and unique_approx > 50
+            and unique_approx > HIGH_CARDINALITY_UNIQUE_APPROX
         ):
             changes.append(
                 Change(
                     column=col_name,
                     operation="encode",
-                    rationale=f"High cardinality string: approx {unique_approx} distinct values > 50",
+                    rationale=f"High cardinality string: approx {unique_approx} distinct values > {HIGH_CARDINALITY_UNIQUE_APPROX}",
                     reversible=True,
                 )
             )
             continue
 
         # Constant column -> drop
-        if is_constant and null_pct <= 50:
+        if is_constant and null_pct <= NULL_HIGH_PCT:
             changes.append(
                 Change(
                     column=col_name,
@@ -446,7 +456,7 @@ def clean(
             df = load_dataframe(path if is_in_memory else resolved_path)
 
         orig_num_types: dict[str, str] = {
-            c.name: c.type_str for c in p.columns if c.type_str in ("int", "float")
+            c.name: c.type_str for c in p.columns if is_numeric_type(c.type_str)
         }
 
         def _restore_numeric_dtypes(frame: Any) -> Any:
@@ -462,7 +472,7 @@ def clean(
                     coerced_col = pd.to_numeric(out_frame[cname], errors="coerce")
                     if coerced_col.isna().sum() > out_frame[cname].isna().sum():
                         continue
-                    if ctype == "int":
+                    if is_int_type(ctype):
                         non_na = coerced_col.dropna()
                         if not non_na.empty and (non_na % 1 == 0).all():
                             try:
@@ -512,7 +522,7 @@ def clean(
                 if col_name in df.columns:
                     col_obj = next((c for c in p.columns if c.name == col_name), None)
                     coerced_count = 0
-                    if col_obj and col_obj.type_str in ("int", "float"):
+                    if col_obj and is_numeric_type(col_obj.type_str):
                         before_nulls = int(df[col_name].isnull().sum())
                         coerced_data = pd.to_numeric(df[col_name], errors="coerce")
                         after_nulls = int(coerced_data.isnull().sum())
@@ -539,7 +549,7 @@ def clean(
                         if getattr(p, "is_sampled", False) or not col_obj
                         else int(col_obj.null_count)
                     )
-                    if col_obj and col_obj.type_str in ("int", "float"):
+                    if col_obj and is_numeric_type(col_obj.type_str):
                         coerced_data = pd.to_numeric(col_data, errors="coerce")
                         coerced_count = max(
                             0, int(coerced_data.isnull().sum() - null_count)

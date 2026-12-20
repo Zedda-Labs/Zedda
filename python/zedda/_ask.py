@@ -853,7 +853,7 @@ def _ask_pattern_d(p: Any, question: str):
         binary = [
             c
             for c in p.columns
-            if c.type_str in ("int", "float")
+            if c.type_str.lower() in ("int", "integer", "float", "float64", "float32")
             and c.unique_approx is not None
             and c.unique_approx <= 2
             and c.val_min == 0
@@ -870,7 +870,18 @@ def _ask_pattern_d(p: Any, question: str):
 
     # ── ID columns ────────────────────────────────────────────────
     if any(kw in q_lower for kw in ("id column", "id columns", "identifier")):
-        id_cols = [c for c in p.columns if c.type_str == "int" and c.unique_pct > 95]
+        from ._constants import (
+            ID_UNIQUE_PCT,
+            NULL_HIGH_PCT,
+            is_int_type,
+            is_numeric_type,
+        )
+
+        id_cols = [
+            c
+            for c in p.columns
+            if is_int_type(c.type_str) and c.unique_pct > ID_UNIQUE_PCT
+        ]
         if not id_cols:
             return ("No obvious ID columns detected.", False, {})
         names = ", ".join(f"'{c.name}'" for c in id_cols)
@@ -912,10 +923,12 @@ def _ask_pattern_d(p: Any, question: str):
         # Adaptive threshold: use |skewness| > 1 for smaller datasets,
         # |skewness| > 2 for large ones (reduces false positives at scale)
         threshold = 2.0 if num_rows >= 10_000 else 1.0
+        from ._constants import is_numeric_type
+
         skewed = [
             c
             for c in p.columns
-            if c.type_str in ("int", "float")
+            if is_numeric_type(c.type_str)
             and c.skewness is not None
             and abs(c.skewness) > threshold
         ]
@@ -942,7 +955,11 @@ def _ask_pattern_d(p: Any, question: str):
     if any(
         kw in q_lower for kw in ("string", "text column", "text columns", "categorical")
     ):
-        str_cols = [c for c in p.columns if c.type_str not in ("int", "float", "bool")]
+        from ._constants import is_numeric_type
+
+        str_cols = [
+            c for c in p.columns if not is_numeric_type(c.type_str, include_bool=True)
+        ]
         if not str_cols:
             return ("No string/categorical columns found.", False, {})
         lines = [f"  {c.name} ({c.unique_approx} unique values)" for c in str_cols]
@@ -954,7 +971,9 @@ def _ask_pattern_d(p: Any, question: str):
 
     # ── Numeric columns ───────────────────────────────────────────
     if any(kw in q_lower for kw in ("numeric", "numeric columns", "numerical")):
-        num = [c for c in p.columns if c.type_str in ("int", "float")]
+        from ._constants import is_numeric_type
+
+        num = [c for c in p.columns if is_numeric_type(c.type_str)]
         if not num:
             return ("No numeric columns found.", False, {})
         lines = [
@@ -993,11 +1012,13 @@ def _ask_pattern_d(p: Any, question: str):
         drop_list = []
         for c in p.columns:
             reasons = []
-            if c.type_str == "int" and c.unique_pct > 95:
+            from ._constants import ID_UNIQUE_PCT, NULL_HIGH_PCT, is_int_type
+
+            if is_int_type(c.type_str) and c.unique_pct > ID_UNIQUE_PCT:
                 reasons.append(f"ID-like ({c.unique_pct:.0f}% unique)")
             if c.is_constant:
                 reasons.append("constant")
-            if c.null_pct > 70:
+            if c.null_pct > NULL_HIGH_PCT:
                 reasons.append(f"{c.null_pct:.0f}% nulls")
             if reasons:
                 drop_list.append((c.name, ", ".join(reasons)))

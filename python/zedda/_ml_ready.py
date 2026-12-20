@@ -13,13 +13,23 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ._constants import (
+    HIGH_CARDINALITY_UNIQUE_APPROX,
+    ID_UNIQUE_PCT,
+    NULL_HIGH_PCT,
+    NULL_IMPUTE_PCT,
+    STR_ID_UNIQUE_PCT,
+    is_int_type,
+    is_numeric_type,
+    is_text_or_unknown_type,
+)
 from ._warnings import is_outlier_column
 
 
 # FIX M-35: Extract magic numbers as named constants.
 LOOKS_GOOD_MAX_UNIQUE_INT = 15
 LOOKS_GOOD_MAX_UNIQUE_STR = 20
-LOOKS_GOOD_MAX_NULL_PCT = 5.0
+LOOKS_GOOD_MAX_NULL_PCT = NULL_IMPUTE_PCT
 
 
 def compute_ml_readiness_score(p: Any, target: str | None = None) -> dict:
@@ -96,7 +106,7 @@ def compute_ml_readiness_score(p: Any, target: str | None = None) -> dict:
         col_has_issue = False
 
         # High nulls = critical (drop)
-        if col.null_pct > 50:
+        if col.null_pct > NULL_HIGH_PCT:
             issues.append(
                 {
                     "column": col.name,
@@ -115,8 +125,8 @@ def compute_ml_readiness_score(p: Any, target: str | None = None) -> dict:
         # ID-like integer column = warning (drop)
         if (
             not_single_const
-            and col.type_str == "int"
-            and (col.unique_pct or 0.0) > 95
+            and is_int_type(col.type_str)
+            and (col.unique_pct or 0.0) > ID_UNIQUE_PCT
             and not is_outlier_column(col)
         ):
             issues.append(
@@ -135,8 +145,8 @@ def compute_ml_readiness_score(p: Any, target: str | None = None) -> dict:
         # ID-like string = warning (drop)
         if (
             not_single_const
-            and col.type_str in ("str", "unknown")
-            and (col.unique_pct or 0.0) > 80
+            and is_text_or_unknown_type(col.type_str)
+            and (col.unique_pct or 0.0) > STR_ID_UNIQUE_PCT
         ):
             issues.append(
                 {
@@ -167,8 +177,8 @@ def compute_ml_readiness_score(p: Any, target: str | None = None) -> dict:
             continue
 
         # Moderate nulls = critical (impute)
-        if col.null_pct > 5:
-            if col.type_str in ("int", "float"):
+        if col.null_pct > NULL_IMPUTE_PCT:
+            if is_numeric_type(col.type_str):
                 fix = (
                     f"df[{col.name!r}] = pd.to_numeric(df[{col.name!r}], errors='coerce'); "
                     f"df[{col.name!r}] = df[{col.name!r}].fillna(df[{col.name!r}].median())"
@@ -188,7 +198,10 @@ def compute_ml_readiness_score(p: Any, target: str | None = None) -> dict:
             col_has_issue = True
 
         # High cardinality string = warning (encode)
-        if col.type_str in ("str", "unknown") and (col.unique_approx or 0) > 50:
+        if (
+            is_text_or_unknown_type(col.type_str)
+            and (col.unique_approx or 0) > HIGH_CARDINALITY_UNIQUE_APPROX
+        ):
             issues.append(
                 {
                     "column": col.name,
@@ -263,7 +276,7 @@ def _looks_good_message(col) -> str:
     unique_approx = getattr(col, "unique_approx", None)
     # Binary target
     if (
-        col.type_str in ("int", "float")
+        is_numeric_type(col.type_str)
         and col.val_min == 0
         and col.val_max == 1
         and unique_approx is not None
@@ -273,21 +286,21 @@ def _looks_good_message(col) -> str:
 
     # Low-cardinality categorical
     if (
-        col.type_str == "int"
+        is_int_type(col.type_str)
         and unique_approx is not None
         and unique_approx <= LOOKS_GOOD_MAX_UNIQUE_INT
     ):
         return f"{unique_approx} unique values, good categorical feature"
 
     if (
-        col.type_str == "str"
+        is_text_or_unknown_type(col.type_str)
         and unique_approx is not None
         and unique_approx <= LOOKS_GOOD_MAX_UNIQUE_STR
     ):
         return f"{unique_approx} unique values, good categorical feature"
 
     # Clean numeric
-    if col.type_str in ("int", "float") and col.null_pct < LOOKS_GOOD_MAX_NULL_PCT:
+    if is_numeric_type(col.type_str) and col.null_pct < LOOKS_GOOD_MAX_NULL_PCT:
         return f"clean numeric (nulls={col.null_pct:.1f}%)"
 
     return "no issues detected"
