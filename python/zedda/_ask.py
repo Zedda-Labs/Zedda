@@ -779,7 +779,7 @@ def _ask_pattern_d(p: Any, question: str):
     # ── Correlated columns ────────────────────────────────────────
     if any(kw in q_lower for kw in ("correlated", "correlation", "multicollinear")):
         if not p.correlations:
-            return ("No strong correlations (|r| >= 0.7) found.", False, {})
+            return ("No strong correlations (|r| >= 0.5) found.", False, {})
         lines = [
             f"  '{cr.col_a}' <-> '{cr.col_b}'  r={cr.r:+.2f}  [{cr.strength}]"
             for cr in p.correlations
@@ -986,6 +986,46 @@ def _build_ask_context(p: Any, question: str) -> str:
     return _json.dumps(context, separators=(",", ":"))
 
 
+def _resolve_ai_endpoint() -> str:
+    """Resolve and validate the configured Zedda AI HTTPS endpoint URL."""
+    import ipaddress
+    import os
+    from urllib.parse import urlparse
+
+    default_url = "https://api.groq.com/openai/v1/chat/completions"
+    raw = os.environ.get("ZEDDA_AI_ENDPOINT")
+    if raw is None or not raw.strip():
+        raw = _AI_ENDPOINT or default_url
+    endpoint = raw.strip()
+    parsed = urlparse(endpoint)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ZeddaError(
+            "Invalid ZEDDA_AI_ENDPOINT: URL must use https:// with a valid hostname."
+        )
+    host = parsed.hostname.lower().rstrip(".")
+    if host in {
+        "localhost",
+        "localhost.localdomain",
+        "metadata.google.internal",
+    } or host.endswith(".local"):
+        raise ZeddaError(
+            f"Blocked ZEDDA_AI_ENDPOINT hostname '{parsed.hostname}': "
+            "local or metadata hosts are disallowed."
+        )
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (
+        ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast
+    ):
+        raise ZeddaError(
+            f"Blocked ZEDDA_AI_ENDPOINT address '{parsed.hostname}': "
+            "loopback/link-local addresses are disallowed."
+        )
+    return endpoint
+
+
 # ─────────────────────────────────────────────────────────────────
 #  SEC-Q05 / SEC-Q07: Zedda AI call (internal — never exposed)
 # ─────────────────────────────────────────────────────────────────
@@ -999,6 +1039,11 @@ def _ask_zedda_ai(context_json: str, question: str, model: str):
       SEC-Q07: timeout=10; all exceptions caught and returned as strings.
     """
     import os as _os
+
+    try:
+        endpoint = _resolve_ai_endpoint()
+    except ZeddaError as exc:
+        return None, str(exc)
 
     try:
         import requests as _requests
@@ -1038,7 +1083,7 @@ def _ask_zedda_ai(context_json: str, question: str, model: str):
 
     try:
         resp = _requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
+            endpoint,
             headers=headers,
             json=payload,
             timeout=10,  # SEC-Q07
@@ -1513,7 +1558,7 @@ def answer_correlation_summary(p, question: str):
     if any(kw in q_l for kw in ("correlation", "correlations", "correlated")):
         corrs = getattr(p, "correlations", [])
         if not corrs:
-            return "No strong correlations (|r| >= 0.7) found."
+            return "No strong correlations (|r| >= 0.5) found."
         lines = [
             f"  '{cr.col_a}' <-> '{cr.col_b}'  r={cr.r:+.2f}  [{cr.strength}]"
             for cr in corrs
@@ -1637,6 +1682,9 @@ def answer_time_series(question: str, p):
 
 class OfflineAnswer(str):
     """String subclass that allows tuple-like indexing for compatibility with older internal tests."""
+
+    show_fix_tip: bool
+    kwargs: dict[str, Any]
 
     def __new__(cls, text: str, show_fix_tip: bool = False, kwargs: dict | None = None):
         obj = super().__new__(cls, text)
