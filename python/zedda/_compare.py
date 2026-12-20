@@ -203,6 +203,8 @@ def compute_distribution_shift(
             def eval_cdf(edges: list[float], counts: list[int], x: float) -> float:
                 if len(edges) < 2 or sum(counts) == 0:
                     return 0.0
+                if edges[-1] <= edges[0]:
+                    return 0.0 if x < edges[0] else 1.0
                 if x <= edges[0]:
                     return 0.0
                 if x >= edges[-1]:
@@ -260,15 +262,29 @@ def compute_distribution_shift(
 
             # 3. Wasserstein Distance
             if _SCIPY_AVAILABLE and len(ca_bins) > 0 and len(cb_bins) > 0:
-                centers_a = [
-                    0.5 * (edges_a[i] + edges_a[i + 1]) for i in range(len(ca_bins))
-                ]
-                centers_b = [
-                    0.5 * (edges_b[i] + edges_b[i + 1]) for i in range(len(cb_bins))
-                ]
+                if ca_max > ca_min:
+                    centers_a = [
+                        0.5 * (edges_a[i] + edges_a[i + 1])
+                        for i in range(len(ca_bins))
+                    ]
+                    weights_a = ca_bins
+                else:
+                    centers_a = [float(ca_min)]
+                    weights_a = [sum(ca_bins)]
+
+                if cb_max > cb_min:
+                    centers_b = [
+                        0.5 * (edges_b[i] + edges_b[i + 1])
+                        for i in range(len(cb_bins))
+                    ]
+                    weights_b = cb_bins
+                else:
+                    centers_b = [float(cb_min)]
+                    weights_b = [sum(cb_bins)]
+
                 wd = float(
                     wasserstein_distance(
-                        centers_a, centers_b, u_weights=ca_bins, v_weights=cb_bins
+                        centers_a, centers_b, u_weights=weights_a, v_weights=weights_b
                     )
                 )
             else:
@@ -453,23 +469,28 @@ def compute_verdict(
     # Type mismatches = critical
     critical_errors += len(schema_diff["type_mismatches"])
 
-    # Distribution shifts = warning
+    # Distribution shifts / moderate shifts / indeterminate drift = warning
+    indeterminate_count = 0
     for s in shifts:
-        if s["is_shift"]:
+        if s.get("is_shift") or not s.get("is_stable", True):
             warnings += 1
+        elif s.get("status") == "INDETERMINATE":
+            indeterminate_count += 1
 
     # Category drift / unseen categories in test set = warning
     if category_diffs:
         for c in category_diffs:
-            if not c.get("overflowed") and c.get("new_in_b"):
+            if c.get("status") == "INDETERMINATE":
+                indeterminate_count += 1
+            elif not c.get("overflowed") and c.get("new_in_b"):
                 warnings += 1
 
     if critical_errors > 0:
         verdict = "FAIL"
         safe_to_train = False
-    elif warnings > 0:
+    elif warnings > 0 or indeterminate_count > 0:
         verdict = "REVIEW"
-        safe_to_train = True  # review but probably OK
+        safe_to_train = warnings > 0 and indeterminate_count == 0
     else:
         verdict = "PASS"
         safe_to_train = True
@@ -481,6 +502,10 @@ def compute_verdict(
         )
     if warnings:
         parts.append(f"{warnings} warning{'s' if warnings != 1 else ''}")
+    if indeterminate_count:
+        parts.append(
+            f"{indeterminate_count} indeterminate check{'s' if indeterminate_count != 1 else ''}"
+        )
     if not parts:
         parts.append("no issues")
 
@@ -705,9 +730,8 @@ def compare(
     shifts = compute_distribution_shift(p_a.columns, p_b.columns)
     for s in shifts:
         name = s["col_name"]
-        is_int = next(c.type_str == "int" for c in p_a.columns if c.name == name)
-        mean_a_s = format_num(s["mean_a"], is_int)
-        mean_b_s = format_num(s["mean_b"], is_int)
+        mean_a_s = format_num(s["mean_a"], False)
+        mean_b_s = format_num(s["mean_b"], False)
         shift_pct = s["shift_pct"]
         psi = s.get("psi", 0.0)
         ks_stat = s.get("ks_stat", 0.0)
@@ -725,7 +749,13 @@ def compare(
 
         metrics_str = f"({', '.join(metrics_parts)})" if metrics_parts else ""
 
-        if not s["is_stable"] and s["is_shift"]:
+        if s.get("status") == "INDETERMINATE":
+            _console.print(
+                f"  [yellow]?[/yellow]  {rich_escape(name):<16}: "
+                f"mean {mean_a_s} {arrow_r} {mean_b_s}  "
+                f"[dim]indeterminate (insufficient distribution evidence)[/dim]"
+            )
+        elif not s["is_stable"] and s["is_shift"]:
             _console.print(
                 f"  [yellow]{warn_sym}[/yellow]  {rich_escape(name):<16}: "
                 f"mean {mean_a_s} {arrow_r} {mean_b_s}  "
@@ -750,7 +780,12 @@ def compare(
         _console.print(f"\n{section_header('Category Drift')}")
         for c in cat_diffs:
             name = c["col_name"]
-            if not c.get("overflowed"):
+            if c.get("status") == "INDETERMINATE":
+                _console.print(
+                    f"  [yellow]?[/yellow]  {rich_escape(name):<16}: "
+                    f"[dim]{c.get('reason') or 'category drift indeterminate'}[/dim]"
+                )
+            elif not c.get("overflowed"):
                 new_b = c.get("new_in_b", [])
                 missing_b = c.get("missing_in_b", [])
                 jaccard = c.get("jaccard", 1.0)
