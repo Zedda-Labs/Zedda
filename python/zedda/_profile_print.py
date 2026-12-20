@@ -222,7 +222,11 @@ def _print_report(p: Any) -> None:
         )
         if scanned_rows == total_rows and p.columns:
             vc_m = p.columns[0].metrics.get("valid_count")
-            cov_m = p.overall_metrics.get("null_pct") if hasattr(p, "overall_metrics") else None
+            cov_m = (
+                p.overall_metrics.get("null_pct")
+                if hasattr(p, "overall_metrics")
+                else None
+            )
             if cov_m and cov_m.coverage and cov_m.coverage.rows_examined < p.num_rows:
                 scanned_rows = cov_m.coverage.rows_examined
                 total_rows = cov_m.coverage.rows_total or p.num_rows

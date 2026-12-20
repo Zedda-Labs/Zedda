@@ -67,13 +67,21 @@ def detect_column_issues(col, p) -> list:
         )
 
     is_outlier = is_outlier_column(col)
-    total_c = getattr(col, "total_count", None)
-    enough_rows_for_id = total_c is None or total_c == 0 or total_c > 10
+    not_single_const = not getattr(col, "is_constant", False)
 
-    if enough_rows_for_id and col.type_str == "int" and col.unique_pct > 95 and not is_outlier:
+    if (
+        not_single_const
+        and col.type_str == "int"
+        and col.unique_pct > 95
+        and not is_outlier
+    ):
         issues.append({"type": "id_like", "severity": "critical", "action": "drop"})
 
-    if enough_rows_for_id and col.type_str in ("str", "unknown") and (col.unique_pct or 0.0) > 80:
+    if (
+        not_single_const
+        and col.type_str in ("str", "unknown")
+        and (col.unique_pct or 0.0) > 80
+    ):
         issues.append(
             {"type": "id_like_string", "severity": "warning", "action": "drop"}
         )
@@ -183,7 +191,9 @@ def get_fix_action(col, issue: dict) -> dict:
         res["evidence_metric"] = {"is_constant": True}
     elif itype == "outlier":
         vmax = 0.0 if col.val_max is None else col.val_max
-        mult_label = 4 if (col.unique_approx is not None and col.unique_approx <= 10) else 10
+        mult_label = (
+            4 if (col.unique_approx is not None and col.unique_approx <= 10) else 10
+        )
         res["message"] = f"Extreme outliers (max {vmax:.1f} > {mult_label}x mean)"
         res["fix_action"] = "Clip at 99th percentile."
         res["fix_code"] = (

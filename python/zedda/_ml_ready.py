@@ -110,12 +110,11 @@ def compute_ml_readiness_score(p: Any, target: str | None = None) -> dict:
             score -= 15
             continue
 
-        total_c = getattr(col, "total_count", None)
-        enough_rows_for_id = total_c is None or total_c == 0 or total_c > 10
+        not_single_const = not getattr(col, "is_constant", False)
 
         # ID-like integer column = warning (drop)
         if (
-            enough_rows_for_id
+            not_single_const
             and col.type_str == "int"
             and (col.unique_pct or 0.0) > 95
             and not is_outlier_column(col)
@@ -134,7 +133,11 @@ def compute_ml_readiness_score(p: Any, target: str | None = None) -> dict:
             continue
 
         # ID-like string = warning (drop)
-        if enough_rows_for_id and col.type_str in ("str", "unknown") and (col.unique_pct or 0.0) > 80:
+        if (
+            not_single_const
+            and col.type_str in ("str", "unknown")
+            and (col.unique_pct or 0.0) > 80
+        ):
             issues.append(
                 {
                     "column": col.name,
@@ -493,7 +496,9 @@ def ml_ready(
             )
             keep_cols.append(col.name)
         else:
-            drop_issue = next((i for i in issues_found if i.get("action") == "drop"), None)
+            drop_issue = next(
+                (i for i in issues_found if i.get("action") == "drop"), None
+            )
             issue = drop_issue or issues_found[0]
             action = get_fix_action(col, issue)
             if action["action_type"] == "drop":

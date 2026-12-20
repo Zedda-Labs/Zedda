@@ -264,8 +264,7 @@ def compute_distribution_shift(
             if _SCIPY_AVAILABLE and len(ca_bins) > 0 and len(cb_bins) > 0:
                 if ca_max > ca_min:
                     centers_a = [
-                        0.5 * (edges_a[i] + edges_a[i + 1])
-                        for i in range(len(ca_bins))
+                        0.5 * (edges_a[i] + edges_a[i + 1]) for i in range(len(ca_bins))
                     ]
                     weights_a = ca_bins
                 else:
@@ -274,8 +273,7 @@ def compute_distribution_shift(
 
                 if cb_max > cb_min:
                     centers_b = [
-                        0.5 * (edges_b[i] + edges_b[i + 1])
-                        for i in range(len(cb_bins))
+                        0.5 * (edges_b[i] + edges_b[i + 1]) for i in range(len(cb_bins))
                     ]
                     weights_b = cb_bins
                 else:

@@ -37,7 +37,13 @@ def generate_fix_code(p: Any) -> dict:
     all_code = []
 
     # Priority order: drop > impute > clip > encode
-    action_priority = {"drop": 1, "drop_invalid": 2, "impute": 3, "clip": 4, "encode": 5}
+    action_priority = {
+        "drop": 1,
+        "drop_invalid": 2,
+        "impute": 3,
+        "clip": 4,
+        "encode": 5,
+    }
 
     for col in p.columns:
         issues = detect_column_issues(col, p)
@@ -149,7 +155,7 @@ def apply_fixes_to_dataframe(df: Any, p: Any) -> Any:
         null_pct = float(getattr(col, "null_pct", 0.0) or 0.0)
         if (
             col.type_str == "int" and unique_pct > 95 and not is_outlier_column(col)
-        ) or (is_const and null_pct <= 50.0):
+        ) or (is_const and null_pct <= 1.0):
             drop_cols.append(col.name)
     if drop_cols:
         df = df.drop(columns=drop_cols, errors="ignore")

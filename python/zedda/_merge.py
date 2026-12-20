@@ -456,7 +456,11 @@ def merge(
                                 f"{file_names[0]} mean, worth investigating"
                             )
                     elif abs(other_col.mean - col.mean) > 1e-10:
-                        std_scale = float(getattr(col, "std", None) or getattr(col, "stddev", None) or 0.0)
+                        std_scale = float(
+                            getattr(col, "std", None)
+                            or getattr(col, "stddev", None)
+                            or 0.0
+                        )
                         z_shift = (
                             abs(other_col.mean - col.mean) / std_scale
                             if std_scale > 1e-10

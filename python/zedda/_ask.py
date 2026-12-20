@@ -190,18 +190,14 @@ def _ask_pattern_a(p: Any, question: str, path: str):
         return None
 
     threshold = float(m.group(1))
-    if any(
-        tok in q_lower
-        for tok in ("at most", "no more than", "up to", "<=")
-    ):
+    if any(tok in q_lower for tok in ("at most", "no more than", "up to", "<=")):
         op_desc = f"at most {threshold}%"
         matched = sorted(
             [col for col in p.columns if col.null_pct <= threshold],
             key=lambda c: c.null_pct,
         )
     elif any(
-        tok in q_lower
-        for tok in ("less than", "under", "below", "fewer than", "<")
+        tok in q_lower for tok in ("less than", "under", "below", "fewer than", "<")
     ):
         op_desc = f"less than {threshold}%"
         matched = sorted(
@@ -251,9 +247,8 @@ def _ask_pattern_a(p: Any, question: str, path: str):
         gradient_rows.append((col.name, col.null_pct, color))
 
     n = len(matched)
-    answer = (
-        f"{n} column{'s' if n > 1 else ''} have {op_desc} nulls:\n\n"
-        + "\n".join(lines)
+    answer = f"{n} column{'s' if n > 1 else ''} have {op_desc} nulls:\n\n" + "\n".join(
+        lines
     )
     return answer, True, {"gradient_rows": gradient_rows}
 
@@ -408,7 +403,9 @@ def _ask_pattern_b(p: Any, question: str):
             )
         if not rows_ok:
             quality_gaps.append(f"at least 100 rows (currently {p.num_rows:,})")
-        reasons = ", ".join(missing_parts + quality_gaps) or "the required domain columns"
+        reasons = (
+            ", ".join(missing_parts + quality_gaps) or "the required domain columns"
+        )
         verdict = (
             f"No — this dataset is not yet suitable for {pos_label}.\n"
             f"Suggestion: Ensure the dataset includes {reasons}."
@@ -444,9 +441,7 @@ def _match_ask_column(columns: Any, hint: str) -> Any:
             if hint_l in col.name.lower():
                 return col
     candidates = [
-        col
-        for col in columns
-        if len(col.name) >= 3 and col.name.lower() in hint_l
+        col for col in columns if len(col.name) >= 3 and col.name.lower() in hint_l
     ]
     if candidates:
         return max(candidates, key=lambda c: len(c.name))
@@ -631,16 +626,68 @@ def _ask_pattern_c(p: Any, question: str, path: str):
 # FIX P-M19: Hoist regex compilation to module scope (was rebuilt on
 # every call to _ask_pattern_d — 7 regexes × every ask() call).
 _SINGLE_COL_PATTERNS = [
-    (re.compile(r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?mean\s+(?:of\s+)?([^\s?!,]+(?:\s+[^\s?!,]+){0,2})\??$", re.I), "mean"),
-    (re.compile(r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?null\s+(?:rate|pct|percent)\s+(?:of\s+)?([^\s?!,]+(?:\s+[^\s?!,]+){0,2})\??$", re.I), "null_pct"),
-    (re.compile(r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?type\s+of\s+([^\s?!,]+)\??$", re.I), "type_str"),
-    (re.compile(r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?min(?:imum)?\s+(?:of\s+)?([^\s?!,]+)\??$", re.I), "val_min"),
-    (re.compile(r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?max(?:imum)?\s+(?:of\s+)?([^\s?!,]+)\??$", re.I), "val_max"),
-    (re.compile(r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?stddev\s+(?:of\s+)?([^\s?!,]+)\??$", re.I), "stddev"),
-    (re.compile(r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?skewness\s+(?:of\s+)?([^\s?!,]+)\??$", re.I), "skewness"),
+    (
+        re.compile(
+            r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?mean\s+(?:of\s+)?([^\s?!,]+(?:\s+[^\s?!,]+){0,2})\??$",
+            re.I,
+        ),
+        "mean",
+    ),
+    (
+        re.compile(
+            r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?null\s+(?:rate|pct|percent)\s+(?:of\s+)?([^\s?!,]+(?:\s+[^\s?!,]+){0,2})\??$",
+            re.I,
+        ),
+        "null_pct",
+    ),
+    (
+        re.compile(
+            r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?type\s+of\s+([^\s?!,]+)\??$",
+            re.I,
+        ),
+        "type_str",
+    ),
+    (
+        re.compile(
+            r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?min(?:imum)?\s+(?:of\s+)?([^\s?!,]+)\??$",
+            re.I,
+        ),
+        "val_min",
+    ),
+    (
+        re.compile(
+            r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?max(?:imum)?\s+(?:of\s+)?([^\s?!,]+)\??$",
+            re.I,
+        ),
+        "val_max",
+    ),
+    (
+        re.compile(
+            r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?stddev\s+(?:of\s+)?([^\s?!,]+)\??$",
+            re.I,
+        ),
+        "stddev",
+    ),
+    (
+        re.compile(
+            r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?skewness\s+(?:of\s+)?([^\s?!,]+)\??$",
+            re.I,
+        ),
+        "skewness",
+    ),
 ]
 
-_NON_COL_HINT_WORDS = {"dataset", "file", "table", "columns", "column", "nulls", "missing", "rows", "data"}
+_NON_COL_HINT_WORDS = {
+    "dataset",
+    "file",
+    "table",
+    "columns",
+    "column",
+    "nulls",
+    "missing",
+    "rows",
+    "data",
+}
 
 
 def _ask_pattern_d(p: Any, question: str):

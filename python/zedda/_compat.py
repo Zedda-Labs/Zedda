@@ -99,42 +99,24 @@ def legacy_to_profile_result(
 
         is_pure_i64 = bool(getattr(c, "is_pure_int64", False))
         is_int_col = c.type_str in ("int", "INTEGER")
-        is_num_col = c.type_str in ("int", "float", "bool", "INTEGER", "FLOAT", "BOOLEAN")
-        is_str_col = c.type_str in ("str", "string", "STRING", "STR", "unknown", "UNKNOWN")
-        is_dt_col = c.type_str in ("datetime", "date", "DATETIME", "DATE")
-        has_measured_str_lens = (
-            is_str_col
-            or (
-                is_dt_col
-                and (
-                    getattr(c, "min_str_len", 0) > 0
-                    or getattr(c, "max_str_len", 0) > 0
-                )
-            )
-        )
         for legacy_attr, can_attr in metric_attrs:
-            if not hasattr(c, legacy_attr) or valid_c == 0:
-                continue
-            if can_attr in ("mean", "min", "max", "std") and not is_num_col:
-                continue
-            if can_attr in ("min_len", "max_len") and not has_measured_str_lens:
-                continue
-            val = getattr(c, legacy_attr)
-            if (
-                is_int_col
-                and not is_pure_i64
-                and can_attr in ("mean", "min", "max", "std")
-            ):
-                stat = MetricStatus.APPROXIMATE
-            else:
-                stat = evidence_status
-            metrics[can_attr] = Metric(
-                value=val,
-                status=stat,
-                coverage=cov,
-                method="legacy",
-                unsupported_fields=unsupported_types,
-            )
+            if hasattr(c, legacy_attr):
+                val = getattr(c, legacy_attr)
+                if (
+                    is_int_col
+                    and not is_pure_i64
+                    and can_attr in ("mean", "min", "max", "std")
+                ):
+                    stat = MetricStatus.APPROXIMATE
+                else:
+                    stat = evidence_status
+                metrics[can_attr] = Metric(
+                    value=val,
+                    status=stat,
+                    coverage=cov,
+                    method="legacy",
+                    unsupported_fields=unsupported_types,
+                )
 
         evidence = exact_evidence.get(col_name) if exact_evidence else None
         if evidence is not None:
