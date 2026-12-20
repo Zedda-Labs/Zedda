@@ -443,3 +443,15 @@ def test_print_format_warnings_ml_ready_report_and_cli(tmp_path, monkeypatch):
     )
     assert fail_out.exit_code == 1
     assert "Report saved" not in fail_out.output
+
+
+def test_csv_adapter_explicit_encoding_override(tmp_path):
+    from zedda._adapters.csv_adapter import CSVAdapter
+
+    csv_bom = tmp_path / "bom.csv"
+    csv_bom.write_bytes(b"\xef\xbb\xbfa,b\n1,2\n3,4\n")
+    adapter = CSVAdapter(str(csv_bom), encoding="utf-8-sig")
+    adapter.open()
+    meta = adapter.coverage()
+    assert meta.row_count == 2
+    assert adapter._encoding == "utf-8-sig"

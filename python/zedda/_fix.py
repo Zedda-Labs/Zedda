@@ -145,7 +145,7 @@ def apply_fixes_to_dataframe(df: Any, p: Any) -> Any:
                     .clip(upper=upper)
                 )
 
-    # Apply ID integer and constant drops (matching detect_column_issues null_pct <= 50)
+    # Apply ID integer and clean constant drops (preserves >1% null columns for imputation)
     drop_cols: list[str] = []
     for col in p.columns:
         if col.name not in df.columns:
@@ -154,7 +154,10 @@ def apply_fixes_to_dataframe(df: Any, p: Any) -> Any:
         is_const = bool(getattr(col, "is_constant", False))
         null_pct = float(getattr(col, "null_pct", 0.0) or 0.0)
         if (
-            col.type_str == "int" and unique_pct > 95 and not is_outlier_column(col)
+            not is_const
+            and col.type_str == "int"
+            and unique_pct > 95
+            and not is_outlier_column(col)
         ) or (is_const and null_pct <= 1.0):
             drop_cols.append(col.name)
     if drop_cols:

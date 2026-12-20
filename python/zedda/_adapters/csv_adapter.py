@@ -121,7 +121,10 @@ class CSVAdapter(InputAdapter):
                     self._encoding = "utf-8-sig"
                 elif raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
                     self._encoding = "utf-16"
-            if self._requested_encoding not in (None, "auto"):
+            if (
+                self._requested_encoding is not None
+                and self._requested_encoding != "auto"
+            ):
                 self._encoding = self._requested_encoding
 
             # Sniff delimiter and quotechar
