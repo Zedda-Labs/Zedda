@@ -54,6 +54,20 @@ class Metric:
         }
 
 
+_STRING_LIKE_TYPES = (
+    "string",
+    "str",
+    "datetime",
+    "date",
+    "unknown",
+    "STRING",
+    "STR",
+    "DATETIME",
+    "DATE",
+    "UNKNOWN",
+)
+
+
 @dataclass(frozen=True)
 class ColumnProfile:
     name: str
@@ -220,17 +234,21 @@ class ColumnProfile:
     @property
     def type_mismatch_pct(self) -> float:
         m = self.metrics.get("null_pct")
-        if not m or not m.coverage or m.coverage.rows_total == 0:
+        if not m or not m.coverage or not m.coverage.rows_total:
             return 0.0
         return (m.parse_errors / m.coverage.rows_total) * 100.0
 
     @property
     def min_str_len(self) -> Any:
+        if self.type_str not in _STRING_LIKE_TYPES or self.valid_count == 0:
+            return None
         m = self.metrics.get("min_len")
         return m.value if m else None
 
     @property
     def max_str_len(self) -> Any:
+        if self.type_str not in _STRING_LIKE_TYPES or self.valid_count == 0:
+            return None
         m = self.metrics.get("max_len")
         return m.value if m else None
 
@@ -285,6 +303,8 @@ class ColumnProfile:
 
     @property
     def mean_str_len(self) -> Any:
+        if self.type_str not in _STRING_LIKE_TYPES or self.valid_count == 0:
+            return None
         m = self.metrics.get("mean_len")
         return m.value if m else self.mean_str_len_val
 
@@ -316,19 +336,32 @@ class ColumnProfile:
     def is_constant(self) -> bool:
         if self.valid_count == 0:
             return False
-        return self.unique_exact == 1 or self.unique_approx == 1
+        return bool(self.unique_exact == 1 or self.unique_approx == 1)
 
     @property
     def unique_pct(self) -> float:
+        uniq = self.unique_approx
+        if uniq is None:
+            return 0.0
+        if "valid_count" in self.metrics and self.valid_count <= 0:
+            return 0.0
         unique_metric = self.metrics.get("unique")
         rows_examined = (
             unique_metric.coverage.rows_examined
             if unique_metric and unique_metric.coverage
             else self.total_count
         )
-        if self.unique_approx is not None and rows_examined > 0:
-            return (self.unique_approx / rows_examined) * 100.0
+        if rows_examined > 0:
+            return float((float(uniq) / rows_examined) * 100.0)
         return 0.0
+
+    @property
+    def unique_valid_pct(self) -> float:
+        uniq = self.unique_approx
+        valid = self.valid_count
+        if uniq is None or valid <= 0:
+            return 0.0
+        return float(min(100.0, (float(uniq) / valid) * 100.0))
 
     @property
     def valid_count(self) -> int:
@@ -369,7 +402,7 @@ class DatasetProfile:
             object.__setattr__(self, "file_name", self.file_name.replace("\\", "/"))
 
     def to_dict(self) -> dict[str, Any]:
-        serialized_corrs = []
+        serialized_corrs: list[Any] = []
         for cr in self.correlations:
             if isinstance(cr, dict):
                 serialized_corrs.append(cr)
