@@ -99,6 +99,13 @@ public:
         return std::move(decoded_data_);
     }
 
+    static bool parse_csv_line_sv(std::string_view               line,
+                                  char                           delimiter,
+                                  char                           quote_char,
+                                  char                           escape_char,
+                                  ScanFn                         scanner_fn,
+                                  std::vector<std::string_view>& fields,
+                                  std::deque<std::string>&       fields_storage);
 
 private:
     // ── Configuration ─────────────────────────────────────────────────────────

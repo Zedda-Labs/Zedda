@@ -523,12 +523,28 @@ std::string_view CsvStreamReader::read_line_mmap() {
 // ─────────────────────────────────────────────────────────────────────────────
 bool CsvStreamReader::parse_line_sv(std::string_view                line,
                                     std::vector<std::string_view>&  fields) {
+    return parse_csv_line_sv(
+        line,
+        config_.delimiter,
+        config_.quote_char,
+        config_.escape_char,
+        scanner_fn_,
+        fields,
+        fields_storage_
+    );
+}
+
+bool CsvStreamReader::parse_csv_line_sv(std::string_view                line,
+                                        char                            delim,
+                                        char                            quote,
+                                        char                            escape_char,
+                                        ScanFn                          scanner_fn,
+                                        std::vector<std::string_view>&  fields,
+                                        std::deque<std::string>&        fields_storage) {
     fields.clear();
 
     const char* data  = line.data();
     size_t      len   = line.size();
-    const char  delim = config_.delimiter;
-    const char  quote = config_.quote_char;
 
     if (len == 0) {
         // Empty line — push one empty field and return
@@ -558,7 +574,7 @@ bool CsvStreamReader::parse_line_sv(std::string_view                line,
             bool has_escape = false;
             size_t qpos = pos;
             while (qpos < len) {
-                if (config_.escape_char != '\0' && data[qpos] == config_.escape_char
+                if (escape_char != '\0' && data[qpos] == escape_char
                     && qpos + 1 < len) {
                     has_escape = true;
                     qpos += 2;
@@ -583,7 +599,7 @@ bool CsvStreamReader::parse_line_sv(std::string_view                line,
                 unescaped.reserve(qpos - field_start);
                 size_t p = field_start;
                 while (p < qpos) {
-                    if (config_.escape_char != '\0' && data[p] == config_.escape_char
+                    if (escape_char != '\0' && data[p] == escape_char
                         && p + 1 < qpos) {
                         unescaped += data[++p];
                         ++p;
@@ -594,8 +610,8 @@ bool CsvStreamReader::parse_line_sv(std::string_view                line,
                         unescaped += data[p++];
                     }
                 }
-                fields_storage_.push_back(std::move(unescaped));
-                fields.push_back(std::string_view(fields_storage_.back()));
+                fields_storage.push_back(std::move(unescaped));
+                fields.push_back(std::string_view(fields_storage.back()));
                 pos = (qpos < len) ? qpos + 1 : qpos;
             }
 
@@ -604,11 +620,11 @@ bool CsvStreamReader::parse_line_sv(std::string_view                line,
             // instead of aborting the rest of the row.
             if (pos < len && data[pos] != delim) {
                 size_t extra_start = pos;
-                size_t next_delim = scanner_fn_(data, len, pos, delim, delim);
+                size_t next_delim = scanner_fn(data, len, pos, delim, delim);
                 std::string combined(fields.back());
                 combined.append(data + extra_start, next_delim - extra_start);
-                fields_storage_.push_back(std::move(combined));
-                fields.back() = std::string_view(fields_storage_.back());
+                fields_storage.push_back(std::move(combined));
+                fields.back() = std::string_view(fields_storage.back());
                 pos = next_delim;
             }
             if (pos < len && data[pos] == delim) {
@@ -631,7 +647,7 @@ bool CsvStreamReader::parse_line_sv(std::string_view                line,
             // so the scanner stops only at the field delimiter (treating any
             // in-field quote as a regular character — liberal CSV mode).
             size_t field_start = pos;
-            size_t end_pos     = scanner_fn_(data, len, pos, delim, delim);
+            size_t end_pos     = scanner_fn(data, len, pos, delim, delim);
 
             fields.push_back(std::string_view(data + field_start, end_pos - field_start));
             pos = end_pos;
