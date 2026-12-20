@@ -29,7 +29,7 @@ The programmatic equivalent of `zd.profile()`. Scans the dataset but **does not 
 
 ---
 
-### `zd.compare(path_a, path_b, sample_size=None) -> None`
+### `zd.compare(path_a, path_b, sample_size=None, print_output=True) -> dict | None`
 
 Compares two datasets side-by-side to detect data drift, schema changes, and new categories.
 
@@ -37,20 +37,23 @@ Compares two datasets side-by-side to detect data drift, schema changes, and new
   * `path_a` (str | Path | pd.DataFrame): Path to the baseline/training dataset, or a DataFrame.
   * `path_b` (str | Path | pd.DataFrame): Path to the production/test dataset, or a DataFrame.
   * `sample_size` (int, optional): Max rows to read per file.
+  * `print_output` (bool, default True): Whether to print the drift report to the terminal.
 * **Returns:**
-  * `None` (prints a drift report to the terminal).
+  * `None` when `print_output=True` (prints report); structured diff `dict` when `print_output=False`.
 
 ---
 
-### `zd.ml_ready(path, sample_size=None) -> None`
+### `zd.ml_ready(path, target=None, sample_size=None, print_output=True) -> tuple[int, dict]`
 
 Analyzes a dataset and provides an ML Readiness Score (0-100), flagging issues that will negatively impact machine learning models.
 
 * **Arguments:**
   * `path` (str | Path | pd.DataFrame): Path to the dataset, or a DataFrame.
+  * `target` (str, optional): Target/label column name excluded from feature-drop penalties.
   * `sample_size` (int, optional): Max rows to sample for profiling.
+  * `print_output` (bool, default True): Whether to print the readiness report to the terminal.
 * **Returns:**
-  * `None` (prints a readiness report to the terminal).
+  * `(score, report)` tuple (`int`, `dict`).
 
 ---
 
@@ -111,15 +114,17 @@ Intelligently merges multiple datasets. Verifies schemas, checks for data drift 
 
 ---
 
-### `zd.warnings(path, sample_size=None) -> None`
+### `zd.warnings(path, sample_size=None, show_fixes=False, print_output=True) -> list[dict] | None`
 
 Prints a clean, formatted list of every data quality warning found in the dataset.
 
 * **Arguments:**
   * `path` (str | Path | pd.DataFrame): Path to the dataset, or a DataFrame.
   * `sample_size` (int, optional): Max rows to sample for profiling.
+  * `show_fixes` (bool, default False): Whether to print copy-paste fix snippets.
+  * `print_output` (bool, default True): Whether to print the formatted warnings table.
 * **Returns:**
-  * `None` (prints a warning report to the terminal).
+  * `None` when `print_output=True`; `list[dict]` of warning entries when `print_output=False`.
 
 ---
 
@@ -174,7 +179,7 @@ Returned by `zd.scan()` and `zd.profile()`.
 * `scan_time_ms` (float): Time taken to scan in milliseconds.
 * `is_sampled` (bool): True if only a sample was read.
 * `columns` (List[ColumnProfile]): List of column statistics.
-* `correlations` (List[CorrelationResult]): List of highly correlated pairs (|r| ≥ 0.7).
+* `correlations` (List[CorrelationResult]): List of correlated pairs (|r| ≥ 0.5).
 
 ### `ColumnProfile` Object
 
