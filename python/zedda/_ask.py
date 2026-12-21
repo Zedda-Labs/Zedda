@@ -7,6 +7,7 @@ Internal module.
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from pathlib import Path
@@ -189,14 +190,37 @@ def _ask_pattern_a(p: Any, question: str, path: str):
         return None
 
     threshold = float(m.group(1))
-    matched = sorted(
-        [col for col in p.columns if col.null_pct > threshold],
-        key=lambda c: c.null_pct,
-        reverse=True,
-    )
+    if any(tok in q_lower for tok in ("at most", "no more than", "up to", "<=")):
+        op_desc = f"at most {threshold}%"
+        matched = sorted(
+            [col for col in p.columns if col.null_pct <= threshold],
+            key=lambda c: c.null_pct,
+        )
+    elif any(
+        tok in q_lower for tok in ("less than", "under", "below", "fewer than", "<")
+    ):
+        op_desc = f"less than {threshold}%"
+        matched = sorted(
+            [col for col in p.columns if col.null_pct < threshold],
+            key=lambda c: c.null_pct,
+        )
+    elif any(tok in q_lower for tok in ("at least", ">=")):
+        op_desc = f"at least {threshold}%"
+        matched = sorted(
+            [col for col in p.columns if col.null_pct >= threshold],
+            key=lambda c: c.null_pct,
+            reverse=True,
+        )
+    else:
+        op_desc = f"more than {threshold}%"
+        matched = sorted(
+            [col for col in p.columns if col.null_pct > threshold],
+            key=lambda c: c.null_pct,
+            reverse=True,
+        )
 
     if not matched:
-        answer = f"No columns have more than {threshold}% nulls."
+        answer = f"No columns have {op_desc} nulls."
         return answer, False, {}
 
     # Build the gradient_rows list used by _render_ask_output
@@ -223,9 +247,8 @@ def _ask_pattern_a(p: Any, question: str, path: str):
         gradient_rows.append((col.name, col.null_pct, color))
 
     n = len(matched)
-    answer = (
-        f"{n} column{'s' if n > 1 else ''} have more than {threshold}% nulls:\n\n"
-        + "\n".join(lines)
+    answer = f"{n} column{'s' if n > 1 else ''} have {op_desc} nulls:\n\n" + "\n".join(
+        lines
     )
     return answer, True, {"gradient_rows": gradient_rows}
 
@@ -293,6 +316,7 @@ def _ask_pattern_b(p: Any, question: str):
             col
             for col in p.columns
             if col.type_str in ("int", "float")
+            and col.unique_approx is not None
             and col.unique_approx <= 2
             and col.val_min == 0
             and col.val_max == 1
@@ -336,43 +360,55 @@ def _ask_pattern_b(p: Any, question: str):
             all_ok = False
         checklist.append((ok, "Timestamp / date column present"))
 
+    null_ok = p.overall_null_pct < 30
+    if not null_ok:
+        all_ok = False
     checklist.append(
         (
-            p.overall_null_pct < 30,
+            null_ok,
             f"Overall null rate acceptable ({p.overall_null_pct:.1f}%)",
         )
     )
-    checklist.append((p.num_rows >= 100, f"Sufficient row count ({p.num_rows:,} rows)"))
+    rows_ok = p.num_rows >= 100
+    if not rows_ok:
+        all_ok = False
+    checklist.append((rows_ok, f"Sufficient row count ({p.num_rows:,} rows)"))
 
     # Compose answer
     pos_label = matched_domain["positive_label"]
     if all_ok:
         verdict = f"Yes — this dataset looks suitable for {pos_label}."
     else:
-        verdict = (
-            f"No — this dataset is missing key signals for {pos_label}.\n"
-            f"Suggestion: Look for a dataset that includes "
-            + (
-                ", ".join(
-                    (
-                        [f"a '{matched_key}'-related column"]
-                        if matched_domain["col_keywords"] and not domain_col_found
-                        else []
-                    )
-                    + (
-                        ["amount/value columns"]
-                        if matched_domain["needs_amount"] and not has_amount
-                        else []
-                    )
-                    + (
-                        ["timestamp/date columns"]
-                        if matched_domain["needs_timestamp"] and not has_timestamp
-                        else []
-                    )
-                )
-                or "the required domain columns"
+        missing_parts = (
+            (
+                [f"a '{matched_key}'-related column"]
+                if matched_domain["col_keywords"] and not domain_col_found
+                else []
             )
-            + "."
+            + (
+                ["amount/value columns"]
+                if matched_domain["needs_amount"] and not has_amount
+                else []
+            )
+            + (
+                ["timestamp/date columns"]
+                if matched_domain["needs_timestamp"] and not has_timestamp
+                else []
+            )
+        )
+        quality_gaps = []
+        if not null_ok:
+            quality_gaps.append(
+                f"lower missingness (currently {p.overall_null_pct:.1f}% overall nulls)"
+            )
+        if not rows_ok:
+            quality_gaps.append(f"at least 100 rows (currently {p.num_rows:,})")
+        reasons = (
+            ", ".join(missing_parts + quality_gaps) or "the required domain columns"
+        )
+        verdict = (
+            f"No — this dataset is not yet suitable for {pos_label}.\n"
+            f"Suggestion: Ensure the dataset includes {reasons}."
         )
 
     detail_lines = [f"Dataset type detected: {dataset_type}"]
@@ -386,6 +422,32 @@ def _ask_pattern_b(p: Any, question: str):
 # ─────────────────────────────────────────────────────────────────
 #  Pattern C — "what is the X rate by Y?"
 # ─────────────────────────────────────────────────────────────────
+def _match_ask_column(columns: Any, hint: str) -> Any:
+    """Resolve a column mention without matching short words inside unrelated text."""
+    import re as _re
+
+    hint_l = hint.strip().strip("`'\"").lower()
+    if not hint_l:
+        return None
+    for col in columns:
+        if col.name.lower() == hint_l:
+            return col
+    hint_tokens = set(_re.findall(r"[a-z0-9_]+", hint_l))
+    for col in columns:
+        if col.name.lower() in hint_tokens:
+            return col
+    if len(hint_l) >= 3:
+        for col in columns:
+            if hint_l in col.name.lower():
+                return col
+    candidates = [
+        col for col in columns if len(col.name) >= 3 and col.name.lower() in hint_l
+    ]
+    if candidates:
+        return max(candidates, key=lambda c: len(c.name))
+    return None
+
+
 def _ask_pattern_c(p: Any, question: str, path: str):
     """
     Performs a pandas groupby on the dataset.
@@ -413,21 +475,8 @@ def _ask_pattern_c(p: Any, question: str, path: str):
         target_hint = (m.group(2) or "").strip()
         group_hint = (m.group(3) or "").strip()
 
-    # Find matching columns (case-insensitive substring match)
-    def _find_col(hint: str):
-        hint_l = hint.lower()
-        # Exact name match first
-        for col in p.columns:
-            if col.name.lower() == hint_l:
-                return col
-        # Substring match
-        for col in p.columns:
-            if hint_l in col.name.lower() or col.name.lower() in hint_l:
-                return col
-        return None
-
-    target_col = _find_col(target_hint)
-    group_col = _find_col(group_hint)
+    target_col = _match_ask_column(p.columns, target_hint)
+    group_col = _match_ask_column(p.columns, group_hint)
 
     if target_col is None or group_col is None:
         return None
@@ -511,6 +560,10 @@ def _ask_pattern_c(p: Any, question: str, path: str):
     if result.empty:
         return None
 
+    result = result.dropna()
+    if result.empty:
+        return None
+
     # 3-color gradient
     max_val = float(result.max())
     min_val = float(result.min())
@@ -519,6 +572,8 @@ def _ask_pattern_c(p: Any, question: str, path: str):
     gradient_rows = []
     for grp_val, mean_val in result.items():
         mv = float(mean_val)
+        if not math.isfinite(mv):
+            continue
         if val_range > 0:
             frac = (mv - min_val) / val_range
         else:
@@ -530,6 +585,9 @@ def _ask_pattern_c(p: Any, question: str, path: str):
         else:
             color = "red"
         gradient_rows.append((str(grp_val), mv, color))
+
+    if not gradient_rows:
+        return None
 
     # Interpretation line
     corr_note = ""
@@ -544,11 +602,11 @@ def _ask_pattern_c(p: Any, question: str, path: str):
     if not corr_note:
         corr_note = ""
 
-    n_groups = len(result)
+    n_groups = len(gradient_rows)
     answer = (
         f"Mean '{target_col.name}' by '{group_col.name}' ({n_groups} groups):\n\n"
         + "\n".join(f"  {g}: {v:.4g}" for g, v, _ in gradient_rows)
-        + f"\n\n{corr_note}"
+        + (f"\n\n{corr_note}" if corr_note else "")
     )
     return (
         answer,
@@ -557,6 +615,7 @@ def _ask_pattern_c(p: Any, question: str, path: str):
             "gradient_rows": gradient_rows,
             "group_label": group_col.name,
             "target_label": target_col.name,
+            "corr_note": corr_note,
         },
     )
 
@@ -567,14 +626,68 @@ def _ask_pattern_c(p: Any, question: str, path: str):
 # FIX P-M19: Hoist regex compilation to module scope (was rebuilt on
 # every call to _ask_pattern_d — 7 regexes × every ask() call).
 _SINGLE_COL_PATTERNS = [
-    (re.compile(r"mean\s+(?:of\s+)?(.+)", re.I), "mean"),
-    (re.compile(r"null\s+(?:rate|pct|percent)\s+(?:of\s+)?(.+)", re.I), "null_pct"),
-    (re.compile(r"type\s+(?:of\s+)?(.+)", re.I), "type_str"),
-    (re.compile(r"min(?:imum)?\s+(?:of\s+)?(.+)", re.I), "val_min"),
-    (re.compile(r"max(?:imum)?\s+(?:of\s+)?(.+)", re.I), "val_max"),
-    (re.compile(r"stddev\s+(?:of\s+)?(.+)", re.I), "stddev"),
-    (re.compile(r"skewness\s+(?:of\s+)?(.+)", re.I), "skewness"),
+    (
+        re.compile(
+            r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?mean\s+(?:of\s+)?([^\s?!,]+(?:\s+[^\s?!,]+){0,2})\??$",
+            re.I,
+        ),
+        "mean",
+    ),
+    (
+        re.compile(
+            r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?null\s+(?:rate|pct|percent)\s+(?:of\s+)?([^\s?!,]+(?:\s+[^\s?!,]+){0,2})\??$",
+            re.I,
+        ),
+        "null_pct",
+    ),
+    (
+        re.compile(
+            r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?type\s+of\s+([^\s?!,]+)\??$",
+            re.I,
+        ),
+        "type_str",
+    ),
+    (
+        re.compile(
+            r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?min(?:imum)?\s+(?:of\s+)?([^\s?!,]+)\??$",
+            re.I,
+        ),
+        "val_min",
+    ),
+    (
+        re.compile(
+            r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?max(?:imum)?\s+(?:of\s+)?([^\s?!,]+)\??$",
+            re.I,
+        ),
+        "val_max",
+    ),
+    (
+        re.compile(
+            r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?stddev\s+(?:of\s+)?([^\s?!,]+)\??$",
+            re.I,
+        ),
+        "stddev",
+    ),
+    (
+        re.compile(
+            r"(?:^|\b)(?:what(?:'s|\s+is)\s+(?:the\s+)?)?skewness\s+(?:of\s+)?([^\s?!,]+)\??$",
+            re.I,
+        ),
+        "skewness",
+    ),
 ]
+
+_NON_COL_HINT_WORDS = {
+    "dataset",
+    "file",
+    "table",
+    "columns",
+    "column",
+    "nulls",
+    "missing",
+    "rows",
+    "data",
+}
 
 
 def _ask_pattern_d(p: Any, question: str):
@@ -596,19 +709,12 @@ def _ask_pattern_d(p: Any, question: str):
         if m:
             col_hint = m.group(1).strip().rstrip("?").strip()
             col_hint_l = col_hint.lower()
-            found = None
-            # Exact match first
-            for col in p.columns:
-                if col.name.lower() == col_hint_l:
-                    found = col
-                    break
-            # Substring match
+            if col_hint_l in _NON_COL_HINT_WORDS:
+                continue
+            found = _match_ask_column(p.columns, col_hint)
             if found is None:
-                for col in p.columns:
-                    if col_hint_l in col.name.lower() or col.name.lower() in col_hint_l:
-                        found = col
-                        break
-            if found is None:
+                if " " in col_hint_l or len(col_hint_l) > 40:
+                    continue
                 avail = ", ".join(c.name for c in p.columns[:15])
                 if len(p.columns) > 15:
                     avail += f" ... ({num_cols - 15} more)"
@@ -727,13 +833,15 @@ def _ask_pattern_d(p: Any, question: str):
         is_int = lambda c: c.type_str == "int"
         lines = []
         for c in outliers:
+            c_mean = getattr(c, "mean", None)
+            c_max = getattr(c, "val_max", None)
             ratio_str = (
-                f"{(c.val_max / c.mean):.0f}x" if getattr(c, "mean", 0) > 0 else "far"
+                f"{(c_max / c_mean):.0f}x"
+                if c_mean is not None and c_mean > 0 and c_max is not None
+                else "far"
             )
-            lines.append(
-                f"  {c.name}: max={_format_num(c.val_max, is_int(c))} is "
-                f"{ratio_str} above mean"
-            )
+            max_str = _format_num(c_max, is_int(c)) if c_max is not None else "N/A"
+            lines.append(f"  {c.name}: max={max_str} is {ratio_str} above mean")
         return (
             f"{len(outliers)} column(s) with potential outliers:\n" + "\n".join(lines),
             True,
@@ -746,6 +854,7 @@ def _ask_pattern_d(p: Any, question: str):
             c
             for c in p.columns
             if c.type_str in ("int", "float")
+            and c.unique_approx is not None
             and c.unique_approx <= 2
             and c.val_min == 0
             and c.val_max == 1
@@ -775,7 +884,7 @@ def _ask_pattern_d(p: Any, question: str):
     # ── Correlated columns ────────────────────────────────────────
     if any(kw in q_lower for kw in ("correlated", "correlation", "multicollinear")):
         if not p.correlations:
-            return ("No strong correlations (|r| >= 0.7) found.", False, {})
+            return ("No strong correlations (|r| >= 0.5) found.", False, {})
         lines = [
             f"  '{cr.col_a}' <-> '{cr.col_b}'  r={cr.r:+.2f}  [{cr.strength}]"
             for cr in p.correlations
@@ -806,7 +915,9 @@ def _ask_pattern_d(p: Any, question: str):
         skewed = [
             c
             for c in p.columns
-            if c.type_str in ("int", "float") and abs(c.skewness) > threshold
+            if c.type_str in ("int", "float")
+            and c.skewness is not None
+            and abs(c.skewness) > threshold
         ]
         if not skewed:
             return (
@@ -847,7 +958,12 @@ def _ask_pattern_d(p: Any, question: str):
         if not num:
             return ("No numeric columns found.", False, {})
         lines = [
-            f"  {c.name} ({c.type_str})  mean={_format_num(c.mean, c.type_str == 'int')}"
+            f"  {c.name} ({c.type_str})  mean="
+            + (
+                _format_num(c.mean, False)
+                if c.mean is not None and math.isfinite(c.mean)
+                else "N/A"
+            )
             for c in num
         ]
         return (f"{len(num)} numeric column(s):\n" + "\n".join(lines), False, {})
@@ -856,7 +972,9 @@ def _ask_pattern_d(p: Any, question: str):
     if any(
         kw in q_lower for kw in ("high cardinality", "high-cardinality", "many unique")
     ):
-        high_card = [c for c in p.columns if c.unique_approx > 50]
+        high_card = [
+            c for c in p.columns if c.unique_approx is not None and c.unique_approx > 50
+        ]
         if not high_card:
             return (
                 "No high-cardinality columns found (threshold: >50 unique values).",
@@ -978,6 +1096,46 @@ def _build_ask_context(p: Any, question: str) -> str:
     return _json.dumps(context, separators=(",", ":"))
 
 
+def _resolve_ai_endpoint() -> str:
+    """Resolve and validate the configured Zedda AI HTTPS endpoint URL."""
+    import ipaddress
+    import os
+    from urllib.parse import urlparse
+
+    default_url = "https://api.groq.com/openai/v1/chat/completions"
+    raw = os.environ.get("ZEDDA_AI_ENDPOINT")
+    if raw is None or not raw.strip():
+        raw = _AI_ENDPOINT or default_url
+    endpoint = raw.strip()
+    parsed = urlparse(endpoint)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ZeddaError(
+            "Invalid ZEDDA_AI_ENDPOINT: URL must use https:// with a valid hostname."
+        )
+    host = parsed.hostname.lower().rstrip(".")
+    if host in {
+        "localhost",
+        "localhost.localdomain",
+        "metadata.google.internal",
+    } or host.endswith(".local"):
+        raise ZeddaError(
+            f"Blocked ZEDDA_AI_ENDPOINT hostname '{parsed.hostname}': "
+            "local or metadata hosts are disallowed."
+        )
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (
+        ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast
+    ):
+        raise ZeddaError(
+            f"Blocked ZEDDA_AI_ENDPOINT address '{parsed.hostname}': "
+            "loopback/link-local addresses are disallowed."
+        )
+    return endpoint
+
+
 # ─────────────────────────────────────────────────────────────────
 #  SEC-Q05 / SEC-Q07: Zedda AI call (internal — never exposed)
 # ─────────────────────────────────────────────────────────────────
@@ -991,6 +1149,11 @@ def _ask_zedda_ai(context_json: str, question: str, model: str):
       SEC-Q07: timeout=10; all exceptions caught and returned as strings.
     """
     import os as _os
+
+    try:
+        endpoint = _resolve_ai_endpoint()
+    except ZeddaError as exc:
+        return None, str(exc)
 
     try:
         import requests as _requests
@@ -1030,7 +1193,7 @@ def _ask_zedda_ai(context_json: str, question: str, model: str):
 
     try:
         resp = _requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
+            endpoint,
             headers=headers,
             json=payload,
             timeout=10,  # SEC-Q07
@@ -1075,6 +1238,7 @@ def _render_ask_output(
     verdict_yes: bool = True,  # for Pattern B coloring
     group_label: str = "",
     target_label: str = "",
+    corr_note: str = "",
 ) -> None:
     """Print the ask() answer using Rich (or plain text as fallback)."""
     import os as _os
@@ -1173,15 +1337,10 @@ def _render_ask_output(
                 f"    [{color}]{rich_escape(str(label)):>20}[/{color}]  "
                 f"[{color}]{val:>10.4g}[/{color}]"
             )
-        # Interpretation line
-        interpretation_lines = [
-            ln
-            for ln in answer_text.split("\n")
-            if "correlation" in ln.lower() or "feature" in ln.lower()
-        ]
-        if interpretation_lines:
+        # Interpretation line (passed explicitly via render_kwargs)
+        if corr_note:
             _console.print()
-            _console.print(f"  [dim]{rich_escape(interpretation_lines[0])}[/dim]")
+            _console.print(f"  [dim]{rich_escape(corr_note)}[/dim]")
     elif gradient_rows is not None and len(gradient_rows) > 0 and not target_label:
         # Pattern A: null columns with color-coded severity
         for label, val, color in gradient_rows:
@@ -1505,7 +1664,7 @@ def answer_correlation_summary(p, question: str):
     if any(kw in q_l for kw in ("correlation", "correlations", "correlated")):
         corrs = getattr(p, "correlations", [])
         if not corrs:
-            return "No strong correlations (|r| >= 0.7) found."
+            return "No strong correlations (|r| >= 0.5) found."
         lines = [
             f"  '{cr.col_a}' <-> '{cr.col_b}'  r={cr.r:+.2f}  [{cr.strength}]"
             for cr in corrs
@@ -1599,7 +1758,8 @@ def answer_target_column(question: str, p):
                 if getattr(c, "type_str", "") in ("int", "float")
                 and getattr(c, "val_min", -1) == 0
                 and getattr(c, "val_max", -1) == 1
-                and getattr(c, "unique_approx", 0) <= 2
+                and (c_uniq := getattr(c, "unique_approx", None)) is not None
+                and c_uniq <= 2
             ),
             None,
         )
@@ -1628,6 +1788,9 @@ def answer_time_series(question: str, p):
 
 class OfflineAnswer(str):
     """String subclass that allows tuple-like indexing for compatibility with older internal tests."""
+
+    show_fix_tip: bool
+    kwargs: dict[str, Any]
 
     def __new__(cls, text: str, show_fix_tip: bool = False, kwargs: dict | None = None):
         obj = super().__new__(cls, text)

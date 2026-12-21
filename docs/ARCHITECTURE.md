@@ -38,10 +38,11 @@ large-magnitude values.
 fixed ~16 KB sketch per column, regardless of how many rows the dataset has
 or how many distinct values actually exist.
 
-**The Pearson correlation engine** maintains five running sums per column
-pair (`Σx`, `Σy`, `Σxy`, `Σx²`, `Σy²`) and computes an exact correlation
-coefficient at the end of the scan — no second read of the file, no
-materialized column pairs, O(1) memory per pair.
+**The Pearson correlation engine** maintains numerically stable Welford/Pébay
+centered co-moments per active numeric column pair (`mean_x`, `mean_y`, `c_xx`,
+`c_yy`, `c_xy`) accumulated over cache-friendly blocks and merged across threads
+via Chan's parallel covariance formula — no second read of the file, no
+materialized full columns, and O(1) memory per column pair.
 
 **The SIMD scanner** finds CSV field and row boundaries using AVX2 or
 AVX-512 instructions, 32 or 64 bytes at a time. CPU feature detection runs

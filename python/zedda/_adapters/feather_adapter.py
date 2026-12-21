@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 from collections.abc import Iterator
+from typing import Any
 
 from .. import fasteda_core as _core
 from .._errors import ZeddaError
@@ -46,7 +47,7 @@ class FeatherAdapter(InputAdapter):
         self.is_sampled = is_sampled
         self.sample_size = sample_size
         self.correlate = correlate
-        self._profile = None
+        self._profile: Any = None
         self._total_rows = 0
         self._rows_examined = 0
 

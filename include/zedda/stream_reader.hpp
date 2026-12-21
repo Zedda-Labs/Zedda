@@ -40,6 +40,8 @@
 
 namespace zedda {
 
+class HyperLogLog;
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  ChunkResult — unchanged from v1
 // ─────────────────────────────────────────────────────────────────────────────
@@ -82,13 +84,28 @@ public:
 
     // Process next chunk — updates accumulators in place
     ChunkResult read_chunk(std::vector<ColumnAccumulator>& accumulators);
+    ChunkResult read_chunk(std::vector<ColumnAccumulator>& accumulators,
+                           std::vector<HyperLogLog>*       hlls);
 
     // Getters — unchanged
-    bool                            done()         const { return done_; }
-    int64_t                         rows_read()    const { return rows_read_; }
-    const std::vector<std::string>& column_names() const { return col_names_; }
-    size_t                          num_columns()  const { return col_names_.size(); }
-    const std::string&              path()         const { return path_; }
+    bool                            done()             const { return done_; }
+    int64_t                         rows_read()        const { return rows_read_; }
+    const std::vector<std::string>& column_names()     const { return col_names_; }
+    size_t                          num_columns()      const { return col_names_.size(); }
+    const std::string&              path()             const { return path_; }
+    bool                            is_decoded_input() const noexcept { return decoded_input_; }
+    std::string&&                   take_decoded_data() noexcept {
+        decoded_input_ = false;
+        return std::move(decoded_data_);
+    }
+
+    static bool parse_csv_line_sv(std::string_view               line,
+                                  char                           delimiter,
+                                  char                           quote_char,
+                                  char                           escape_char,
+                                  ScanFn                         scanner_fn,
+                                  std::vector<std::string_view>& fields,
+                                  std::deque<std::string>&       fields_storage);
 
 private:
     // ── Configuration ─────────────────────────────────────────────────────────
@@ -141,7 +158,8 @@ private:
     /// Update an accumulator from a string_view field — zero copy hot path.
     void update_accumulator_sv(ColumnAccumulator&  acc,
                                std::string_view    field,
-                               ColumnType          type);
+                               ColumnType          type,
+                               HyperLogLog*        hll = nullptr);
 
     /// Type detection from string_view (no allocation)
     ColumnType detect_type_sv(std::string_view sv);
@@ -157,7 +175,8 @@ private:
     ColumnType detect_type(const std::string& sample);
     void update_accumulator(ColumnAccumulator&  acc,
                             const std::string&  field,
-                            ColumnType          type);
+                            ColumnType          type,
+                            HyperLogLog*        hll = nullptr);
     bool is_null(const std::string& field) const;
 
     const char* input_data() const {

@@ -22,7 +22,7 @@ LOOKS_GOOD_MAX_UNIQUE_STR = 20
 LOOKS_GOOD_MAX_NULL_PCT = 5.0
 
 
-def compute_ml_readiness_score(p: Any) -> dict:
+def compute_ml_readiness_score(p: Any, target: str | None = None) -> dict:
     """Compute an ML readiness score (0-100) and issue list.
 
     Returns a dict with:
@@ -35,13 +35,64 @@ def compute_ml_readiness_score(p: Any) -> dict:
             is_good: bool — True if column is "looks good"
             good_message: str — reason it's good
         drop_cols: list of str — columns recommended for dropping
-        recommended_feature_count: int — cols - len(drop_cols)
+        recommended_feature_count: int — candidate feature cols minus drop_cols
     """
     score = 100
     issues = []
     drop_cols = []
+    target_matched = False
+
+    if not getattr(p, "columns", None):
+        return {
+            "score": 0,
+            "issues": [
+                {
+                    "column": "<dataset>",
+                    "severity": "critical",
+                    "message": "Dataset has 0 columns — cannot train ML model",
+                    "fix_code": "",
+                    "is_good": False,
+                }
+            ],
+            "drop_cols": [],
+            "recommended_feature_count": 0,
+        }
 
     for col in p.columns:
+        if target and col.name == target:
+            target_matched = True
+            if col.is_constant:
+                issues.append(
+                    {
+                        "column": col.name,
+                        "severity": "critical",
+                        "message": "Target column has constant value (zero variance)",
+                        "fix_code": "",
+                        "is_good": False,
+                    }
+                )
+                score -= 20
+            elif col.null_pct > 50:
+                issues.append(
+                    {
+                        "column": col.name,
+                        "severity": "critical",
+                        "message": f"Target column has {col.null_pct:.1f}% nulls",
+                        "fix_code": "",
+                        "is_good": False,
+                    }
+                )
+                score -= 15
+            else:
+                issues.append(
+                    {
+                        "column": col.name,
+                        "is_good": True,
+                        "good_message": "Target / label column",
+                    }
+                )
+            continue
+
         col_has_issue = False
 
         # High nulls = critical (drop)
@@ -59,8 +110,15 @@ def compute_ml_readiness_score(p: Any) -> dict:
             score -= 15
             continue
 
+        not_single_const = not getattr(col, "is_constant", False)
+
         # ID-like integer column = warning (drop)
-        if col.type_str == "int" and col.unique_pct > 95:
+        if (
+            not_single_const
+            and col.type_str == "int"
+            and (col.unique_pct or 0.0) > 95
+            and not is_outlier_column(col)
+        ):
             issues.append(
                 {
                     "column": col.name,
@@ -75,7 +133,11 @@ def compute_ml_readiness_score(p: Any) -> dict:
             continue
 
         # ID-like string = warning (drop)
-        if col.type_str in ("str", "unknown") and col.unique_pct > 80:
+        if (
+            not_single_const
+            and col.type_str in ("str", "unknown")
+            and (col.unique_pct or 0.0) > 80
+        ):
             issues.append(
                 {
                     "column": col.name,
@@ -141,11 +203,14 @@ def compute_ml_readiness_score(p: Any) -> dict:
 
         # Outlier = info (clip)
         if is_outlier_column(col):
+            mult_label = (
+                4 if (col.unique_approx is not None and col.unique_approx <= 10) else 10
+            )
             issues.append(
                 {
                     "column": col.name,
                     "severity": "info",
-                    "message": f"Extreme outliers (max {col.val_max:.1f} > 10x mean)",
+                    "message": f"Extreme outliers (max {col.val_max:.1f} > {mult_label}x mean)",
                     "fix_code": (
                         f"upper = df[{col.name!r}].quantile(0.99); "
                         f"df[{col.name!r}] = df[{col.name!r}].clip(upper=upper)"
@@ -169,8 +234,21 @@ def compute_ml_readiness_score(p: Any) -> dict:
             }
         )
 
+    if target and not target_matched:
+        issues.append(
+            {
+                "column": target,
+                "severity": "critical",
+                "message": f"Target column '{target}' not found in dataset",
+                "fix_code": "",
+                "is_good": False,
+            }
+        )
+        score -= 30
+
     score = max(0, min(100, score))
-    recommended_feature_count = p.num_cols - len(set(drop_cols))
+    feature_total = p.num_cols - (1 if target_matched else 0)
+    recommended_feature_count = max(0, feature_total - len(set(drop_cols)))
 
     return {
         "score": score,
@@ -182,21 +260,31 @@ def compute_ml_readiness_score(p: Any) -> dict:
 
 def _looks_good_message(col) -> str:
     """Generate a 'looks good' message for a healthy column."""
+    unique_approx = getattr(col, "unique_approx", None)
     # Binary target
     if (
         col.type_str in ("int", "float")
         and col.val_min == 0
         and col.val_max == 1
-        and col.unique_approx <= 2
+        and unique_approx is not None
+        and unique_approx <= 2
     ):
         return "binary (0/1), good ML target"
 
     # Low-cardinality categorical
-    if col.type_str == "int" and col.unique_approx <= LOOKS_GOOD_MAX_UNIQUE_INT:
-        return f"{col.unique_approx} unique values, good categorical feature"
+    if (
+        col.type_str == "int"
+        and unique_approx is not None
+        and unique_approx <= LOOKS_GOOD_MAX_UNIQUE_INT
+    ):
+        return f"{unique_approx} unique values, good categorical feature"
 
-    if col.type_str == "str" and col.unique_approx <= LOOKS_GOOD_MAX_UNIQUE_STR:
-        return f"{col.unique_approx} unique values, good categorical feature"
+    if (
+        col.type_str == "str"
+        and unique_approx is not None
+        and unique_approx <= LOOKS_GOOD_MAX_UNIQUE_STR
+    ):
+        return f"{unique_approx} unique values, good categorical feature"
 
     # Clean numeric
     if col.type_str in ("int", "float") and col.null_pct < LOOKS_GOOD_MAX_NULL_PCT:
@@ -279,7 +367,7 @@ def ml_ready(
         p = scan(path, sample_size=sample_size, correlate=correlate)
     total_ms = (time.perf_counter() - t0) * 1000
 
-    readiness_data = compute_ml_readiness_score(p)
+    readiness_data = compute_ml_readiness_score(p, target=target)
     report = dict(readiness_data)
     report["issues"] = [
         i for i in readiness_data.get("issues", []) if not i.get("is_good")
@@ -301,7 +389,7 @@ def ml_ready(
     check_sym = safe_symbol("✓", "[OK]")
     bullet = safe_symbol("·", "-")
 
-    from .__init__ import __version__
+    from . import __version__
 
     # Header
     _console.print(
@@ -315,16 +403,10 @@ def ml_ready(
     # ML Readiness Score
     score = readiness_data["score"]
 
-    # Base quality score
-    base_score = 100
-    base_score -= min(40, int(p.overall_null_pct * 2))
-    high_null_cols = sum(1 for c in p.columns if c.has_high_nulls)
-    base_score -= min(20, high_null_cols * 5)
-    constant_cols = sum(1 for c in p.columns if c.is_constant)
-    base_score -= min(20, constant_cols * 10)
-    outlier_cols = sum(1 for c in p.columns if is_outlier_column(c))
-    base_score -= min(20, outlier_cols * 3)
-    base_score = max(0, min(100, base_score))
+    # Base quality score (reuse canonical quality heuristic)
+    from ._profile_print import _quality_score
+
+    base_score = _quality_score(p)
 
     bar = render_quality_bar(score)
     color, label = quality_label(score)
@@ -414,7 +496,10 @@ def ml_ready(
             )
             keep_cols.append(col.name)
         else:
-            issue = issues_found[0]
+            drop_issue = next(
+                (i for i in issues_found if i.get("action") == "drop"), None
+            )
+            issue = drop_issue or issues_found[0]
             action = get_fix_action(col, issue)
             if action["action_type"] == "drop":
                 table_verdict.add_row(
@@ -425,18 +510,21 @@ def ml_ready(
                 )
                 drop_cols.append(col.name)
             else:
-                act_desc = (
-                    "Impute median"
-                    if "impute" in action["action_type"]
-                    or "missing" in issue.get("message", "").lower()
-                    else (
-                        "One-hot encode"
-                        if "encode" in action["action_type"]
-                        or "string" in issue.get("message", "").lower()
-                        or "cardinality" in issue.get("message", "").lower()
-                        else "Fix issue"
+                atype = action["action_type"]
+                if atype == "impute":
+                    act_desc = (
+                        "Impute median"
+                        if col.type_str in ("int", "float")
+                        else "Impute mode"
                     )
-                )
+                elif atype == "encode":
+                    act_desc = "Label encode"
+                elif atype == "clip":
+                    act_desc = "Clip p99"
+                elif atype == "drop_invalid":
+                    act_desc = "Coerce invalid"
+                else:
+                    act_desc = "Fix issue"
                 table_verdict.add_row(
                     rich_escape(col.name),
                     "[bold yellow]KEEP after fix[/bold yellow]",

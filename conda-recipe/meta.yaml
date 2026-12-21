@@ -23,7 +23,7 @@ build:
     - PATH
   # Windows ARM64: skip because pyarrow (optional dep for Parquet) has no
   # win_arm64 prebuilt wheel; users on win_arm64 should use pip instead.
-  skip: True  # [py<39 or py>=315]
+  skip: True  # [py<310 or py>=315]
 
 requirements:
   build:
@@ -63,7 +63,7 @@ about:
   description: |
     Zedda is a fast EDA library with a C++17 parallel core. It profiles CSVs
     and Parquet files in constant memory, generates quality reports, flags issues,
-    and auto-generates pandas cleaning code. Supports Python 3.9–3.14.
+    and auto-generates pandas cleaning code. Supports Python 3.10–3.14.
   license: MIT
   license_file: LICENSE
   doc_url: https://github.com/Zedda-Labs/Zedda/blob/main/docs/API.md

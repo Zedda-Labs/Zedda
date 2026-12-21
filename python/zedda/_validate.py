@@ -302,10 +302,13 @@ def validate(
     schema: dict[str, dict[str, Any]] | None = None,
 ) -> ValidationReport:
     """Validate data against a declarative rule contract."""
-    if rules is None and schema is not None:
-        rules = schema
-    elif rules is None and schema is None:
-        raise TypeError("validate() missing required argument 'rules' (or 'schema')")
+    if rules is None:
+        if schema is not None:
+            rules = schema
+        else:
+            raise TypeError(
+                "validate() missing required argument 'rules' (or 'schema')"
+            )
 
     # FIX BUG-13: Warn on unknown rule names.
     _KNOWN_RULES = {
@@ -431,8 +434,11 @@ def validate(
             col_profile, "total_count", getattr(profile, "num_rows", 0)
         )
         unique_metric = getattr(col_profile, "metrics", {}).get("unique")
+        profile_sampled = bool(getattr(profile, "is_sampled", False))
         evidence_is_complete = bool(
-            unique_metric
+            not profile_sampled
+            and unique_metric
+            and unique_metric.status != MetricStatus.SAMPLED
             and unique_metric.coverage
             and unique_metric.coverage.rows_total is not None
             and unique_metric.coverage.rows_examined
@@ -530,7 +536,13 @@ def validate(
         # 2. min
         if "min" in col_rules:
             total_rules += 1
-            limit = _coerce_rule_number(col_rules["min"])
+            raw_min_rule = col_rules["min"]
+            use_exact_int = (
+                bool(getattr(col_profile, "is_pure_int64", False))
+                and isinstance(raw_min_rule, int)
+                and not isinstance(raw_min_rule, bool)
+            )
+            limit = _coerce_rule_number(raw_min_rule, integer=use_exact_int)
             actual_min = getattr(col_profile, "val_min", None)
             if limit is None:
                 failed_rules += 1
@@ -618,7 +630,13 @@ def validate(
         # 3. max
         if "max" in col_rules:
             total_rules += 1
-            limit = _coerce_rule_number(col_rules["max"])
+            raw_max_rule = col_rules["max"]
+            use_exact_int = (
+                bool(getattr(col_profile, "is_pure_int64", False))
+                and isinstance(raw_max_rule, int)
+                and not isinstance(raw_max_rule, bool)
+            )
+            limit = _coerce_rule_number(raw_max_rule, integer=use_exact_int)
             actual_max = getattr(col_profile, "val_max", None)
             if limit is None:
                 failed_rules += 1
@@ -704,7 +722,21 @@ def validate(
                 )
 
         # 4. is_unique (Phase 6.2 Exact vs Approximate Uniqueness)
-        if col_rules.get("is_unique"):
+        if "is_unique" in col_rules and not isinstance(col_rules["is_unique"], bool):
+            total_rules += 1
+            failed_rules += 1
+            col_passed = False
+            col_status = ValidationStatus.FAIL
+            any_critical_failure = True
+            _record_invalid_rule(
+                col_name,
+                "is_unique",
+                "bool",
+                f"Invalid is_unique rule value: {col_rules['is_unique']!r}",
+                breaches,
+                rule_results,
+            )
+        if isinstance(col_rules.get("is_unique"), bool) and col_rules["is_unique"]:
             total_rules += 1
             unique_exact = getattr(col_profile, "unique_exact", -1)
             unique_approx = getattr(col_profile, "unique_approx", None)

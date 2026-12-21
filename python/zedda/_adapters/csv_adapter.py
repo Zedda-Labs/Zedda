@@ -4,6 +4,7 @@ import os
 import tempfile
 import threading
 from collections.abc import Iterator
+from typing import Any
 
 from .. import fasteda_core as _core
 from .._models import InputMeta
@@ -56,7 +57,7 @@ class CSVAdapter(InputAdapter):
         self.is_sampled = is_sampled
         self.sample_size = sample_size
         self.correlate = correlate
-        self._profile = None
+        self._profile: Any = None
         self._encoding = "utf-8"
         self._delimiter = ","
         self._quotechar = '"'
@@ -114,34 +115,30 @@ class CSVAdapter(InputAdapter):
             )
         else:
             # Detect BOM and encoding. Native parsing also receives the result.
-            with open(self.path, "rb") as f:
-                raw = f.read(4)
+            with open(self.path, "rb") as fb:
+                raw = fb.read(4)
                 if raw.startswith(b"\xef\xbb\xbf"):
                     self._encoding = "utf-8-sig"
                 elif raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
                     self._encoding = "utf-16"
-            if self._requested_encoding not in (None, "auto"):
+            if (
+                self._requested_encoding is not None
+                and self._requested_encoding != "auto"
+            ):
                 self._encoding = self._requested_encoding
 
             # Sniff delimiter and quotechar
             try:
-                with open(self.path, encoding=self._encoding) as f:
-                    sample = f.read(1024 * 10)
+                with open(self.path, encoding=self._encoding) as ft:
+                    sample = ft.read(1024 * 10)
                     sniffer = csv.Sniffer()
                     if sample:
                         dialect = sniffer.sniff(sample, delimiters=",\t;|:")
-                        if self._requested_delimiter is None and dialect.delimiter in (
-                            ",",
-                            "\t",
-                            ";",
-                            "|",
-                            ":",
-                        ):
+                        if dialect.delimiter in (",", "\t", ";", "|", ":"):
                             self._delimiter = dialect.delimiter
-                        if self._requested_quotechar is None:
+                        if dialect.quotechar:
                             self._quotechar = dialect.quotechar
-                        if self._requested_escapechar is None:
-                            self._escapechar = dialect.escapechar or "\0"
+                        self._escapechar = dialect.escapechar or "\0"
             except Exception:
                 pass  # fallback to defaults
 
@@ -208,6 +205,7 @@ class CSVAdapter(InputAdapter):
         self._profile.file_path = self.path
         self._row_count = self._profile.num_rows
         self._col_count = self._profile.num_cols
+        self.is_sampled = bool(getattr(self._profile, "is_sampled", False))
 
     def schema(self) -> DatasetSchema:
         if not self._profile:
@@ -225,15 +223,25 @@ class CSVAdapter(InputAdapter):
         if not self._profile:
             self.open()
 
+        total_rows = self._row_count
+        is_sampled_profile = bool(getattr(self._profile, "is_sampled", self.is_sampled))
+        if is_sampled_profile:
+            from .._scan import count_lines
+
+            line_count = count_lines(self.path)
+            if line_count is not None and line_count > 1:
+                total_rows = max(self._row_count, line_count - 1)
+            coverage_fraction = min(1.0, self._row_count / max(1, total_rows))
+        else:
+            coverage_fraction = 1.0
+
         return InputMeta(
             source_path=self.path,
             source_type="file",
             format="csv",
-            row_count=self._row_count,
+            row_count=total_rows,
             column_count=self._col_count,
-            coverage_fraction=1.0
-            if not self.is_sampled
-            else min(1.0, self.sample_size / max(1, self._row_count)),
+            coverage_fraction=coverage_fraction,
             unsupported_types=sorted(
                 {
                     unsupported

@@ -100,6 +100,36 @@ def cleanup_temp(path: str) -> None:
         pass
 
 
+def _detect_text_dialect(path_str: str, ext: str) -> tuple[str, str]:
+    """Detect BOM encoding and CSV/TSV delimiter matching CSVAdapter."""
+    import csv
+
+    enc = "utf-8"
+    try:
+        with open(path_str, "rb") as fb:
+            raw = fb.read(4)
+        if raw.startswith(b"\xef\xbb\xbf"):
+            enc = "utf-8-sig"
+        elif raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+            enc = "utf-16"
+    except OSError as _err:
+        # Best-effort detection: unreadable files keep the default encoding.
+        enc = "utf-8"
+
+    delim = "\t" if ext == ".tsv" else ","
+    try:
+        with open(path_str, encoding=enc) as ft:
+            sample = ft.read(1024 * 10)
+        if sample:
+            dialect = csv.Sniffer().sniff(sample, delimiters=",\t;|:")
+            if dialect.delimiter in (",", "\t", ";", "|", ":"):
+                delim = dialect.delimiter
+    except (OSError, UnicodeDecodeError, csv.Error):
+        # Delimiter sniffing is best-effort; keep default delimiter on failure.
+        pass
+    return delim, enc
+
+
 def load_dataframe(source: Any, columns: list[str] | None = None):
     """Load a pandas DataFrame from a file path or pandas/polars DataFrame.
 
@@ -118,8 +148,8 @@ def load_dataframe(source: Any, columns: list[str] | None = None):
     ext = Path(resolved_str).suffix.lower()
 
     if ext in (".csv", ".txt", ".tsv"):
-        sep = "\t" if ext == ".tsv" else ","
-        return pd.read_csv(resolved_str, sep=sep, usecols=columns)
+        sep, enc = _detect_text_dialect(resolved_str, ext)
+        return pd.read_csv(resolved_str, sep=sep, encoding=enc, usecols=columns)
     if ext in (".parquet", ".pq"):
         return pd.read_parquet(resolved_str, columns=columns)
     if ext in (".arrow", ".ipc"):
@@ -145,3 +175,44 @@ def load_dataframe(source: Any, columns: list[str] | None = None):
         return feather.read_table(resolved_str, columns=columns).to_pandas()
 
     raise ZeddaError(f"Unsupported format: {ext}")
+
+
+def save_dataframe(
+    df: Any, target: str | Path, *, ext_override: str | None = None
+) -> None:
+    """Write a pandas DataFrame cleanly matching its target file format."""
+    path_str = str(target)
+    ext = (ext_override if ext_override is not None else Path(path_str).suffix).lower()
+
+    if ext in (".csv", ".txt"):
+        df.to_csv(path_str, index=False)
+        return
+    if ext == ".tsv":
+        df.to_csv(path_str, sep="\t", index=False)
+        return
+    if ext in (".parquet", ".pq"):
+        require_pyarrow()
+        df.to_parquet(path_str, index=False)
+        return
+    if ext in (".arrow", ".ipc"):
+        require_pyarrow()
+        import pyarrow as pa
+        import pyarrow.ipc as ipc
+
+        table = pa.Table.from_pandas(df, preserve_index=False)
+        with (
+            pa.OSFile(path_str, "wb") as sink,
+            ipc.new_file(sink, table.schema) as writer,
+        ):
+            writer.write_table(table)
+        return
+    if ext == ".feather":
+        require_pyarrow()
+        import pyarrow as pa
+        import pyarrow.feather as feather
+
+        table = pa.Table.from_pandas(df, preserve_index=False)
+        feather.write_feather(table, path_str)
+        return
+
+    raise ZeddaError(f"Unsupported output format: '{ext}'")

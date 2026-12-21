@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import sys
 import tempfile
 import uuid
 from contextlib import contextmanager
@@ -64,15 +65,21 @@ def apply_cleaning_fixes(
                         cleaned[col_name] = coerced
             elif change.operation == "impute":
                 col_data = cleaned[col_name]
-                if pd.api.types.is_numeric_dtype(col_data):
+                if pd.api.types.is_numeric_dtype(
+                    col_data
+                ) and not pd.api.types.is_bool_dtype(col_data):
                     fill_val = col_data.median()
                 else:
                     m = col_data.mode()
                     fill_val = m[0] if not m.empty else "Unknown"
                 if pd.notna(fill_val):
-                    cleaned[col_name] = col_data.fillna(fill_val).infer_objects(
-                        copy=False
-                    )
+                    if (
+                        pd.api.types.is_integer_dtype(col_data)
+                        and isinstance(fill_val, float)
+                        and not float(fill_val).is_integer()
+                    ):
+                        col_data = col_data.astype(float)
+                    cleaned[col_name] = col_data.fillna(fill_val).infer_objects()
             elif change.operation == "encode":
                 cleaned[col_name] = pd.Categorical(cleaned[col_name]).codes
             elif change.operation == "clip":
@@ -110,13 +117,19 @@ def apply_cleaning_fixes(
             continue
 
         # Moderate nulls -> impute
-        if null_count > 0 and col.null_pct > 1:
+        if null_count > 0 and col.null_pct > 5:
             if col.type_str in ("int", "float"):
                 coerced = pd.to_numeric(col_data, errors="coerce")
                 coerced_count = max(0, int(coerced.isnull().sum() - null_count))
                 fill_val = coerced.median()
                 if pd.notna(fill_val):
-                    df[col_name] = coerced.fillna(fill_val).infer_objects(copy=False)
+                    if (
+                        pd.api.types.is_integer_dtype(coerced)
+                        and isinstance(fill_val, float)
+                        and not float(fill_val).is_integer()
+                    ):
+                        coerced = coerced.astype(float)
+                    df[col_name] = coerced.fillna(fill_val).infer_objects()
                     audit_actions.append(
                         {
                             "column": col_name,
@@ -128,7 +141,7 @@ def apply_cleaning_fixes(
             else:
                 m = col_data.mode()
                 fill_val = m[0] if not m.empty else "Unknown"
-                df[col_name] = col_data.fillna(fill_val).infer_objects(copy=False)
+                df[col_name] = col_data.fillna(fill_val).infer_objects()
                 audit_actions.append(
                     {
                         "column": col_name,
@@ -138,11 +151,14 @@ def apply_cleaning_fixes(
                     }
                 )
 
-        # ID-like integer -> drop
+        from ._warnings import is_outlier_column
+
+        # ID-like integer -> drop (exclude outlier columns matching warnings)
         if (
             col.type_str == "int"
             and col.unique_pct > 95
             and getattr(col, "total_count", 0) > 10
+            and not is_outlier_column(col)
         ):
             df = df.drop(columns=[col_name], errors="ignore")
             dropped_cols.append(col_name)
@@ -169,7 +185,11 @@ def apply_cleaning_fixes(
             continue
 
         # High cardinality string -> label encode
-        if col.type_str in ("str", "unknown") and col.unique_approx > 50:
+        if (
+            col.type_str in ("str", "unknown")
+            and col.unique_approx is not None
+            and col.unique_approx > 50
+        ):
             df[col_name] = pd.Categorical(df[col_name]).codes
             audit_actions.append(
                 {
@@ -229,7 +249,7 @@ def _target_lock(target: Path):
     lock_name = hashlib.sha256(str(target).encode("utf-8")).hexdigest()
     lock_path = Path(tempfile.gettempdir()) / f"zedda-clean-{lock_name}.lock"
     with open(lock_path, "a+b") as lock_file:
-        if os.name == "nt":
+        if sys.platform == "win32":
             import msvcrt
 
             lock_file.seek(0, os.SEEK_END)
@@ -255,7 +275,7 @@ def _target_lock(target: Path):
         try:
             yield
         finally:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 import msvcrt
 
                 lock_file.seek(0)
@@ -333,21 +353,10 @@ def execute_cleaning_transaction(
 
     try:
         # Step 1: write_temp_output
-        # FIX BUG-17: Use correct writer for .arrow files (IPC format, not Parquet).
-        if ext == ".arrow":
-            import pyarrow as pa
-            import pyarrow.ipc as ipc
+        # Support all canonical data formats (.csv, .txt, .tsv, .parquet, .pq, .arrow, .ipc, .feather).
+        from ._resolve import save_dataframe
 
-            table = pa.Table.from_pandas(df, preserve_index=False)
-            with (
-                pa.OSFile(str(temp_file), "wb") as sink,
-                ipc.new_file(sink, table.schema) as writer,
-            ):
-                writer.write_table(table)
-        elif ext == ".parquet":
-            df.to_parquet(str(temp_file), index=False)
-        else:
-            df.to_csv(str(temp_file), index=False)
+        save_dataframe(df, temp_file, ext_override=ext)
         steps_taken.append("write_temp_output")
 
         # Step 2: post_write_validate

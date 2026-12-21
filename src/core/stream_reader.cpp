@@ -62,6 +62,7 @@ void append_utf8(std::string& out, uint32_t codepoint) {
     } else {
         out.push_back(static_cast<char>(0xf0 | (codepoint >> 18)));
         out.push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
         out.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
     }
 }
@@ -268,6 +269,11 @@ std::vector<ColumnAccumulator> CsvStreamReader::make_accumulators() const {
 //  read_chunk() — main dispatch
 // ─────────────────────────────────────────────────────────────────────────────
 ChunkResult CsvStreamReader::read_chunk(std::vector<ColumnAccumulator>& accs) {
+    return read_chunk(accs, nullptr);
+}
+
+ChunkResult CsvStreamReader::read_chunk(std::vector<ColumnAccumulator>& accs,
+                                        std::vector<HyperLogLog>*       hlls) {
     ChunkResult result;
 
     if (done_) {
@@ -347,7 +353,11 @@ ChunkResult CsvStreamReader::read_chunk(std::vector<ColumnAccumulator>& accs) {
                     accs[col].type  = col_types_[col];
                 }
 
-                update_accumulator_sv(accs[col], field, col_types_[col]);
+                update_accumulator_sv(
+                    accs[col],
+                    field,
+                    col_types_[col],
+                    (hlls && col < hlls->size()) ? &(*hlls)[col] : nullptr);
             }
 
             ++chunk_rows;
@@ -395,7 +405,11 @@ ChunkResult CsvStreamReader::read_chunk(std::vector<ColumnAccumulator>& accs) {
                     col_types_[col] = detect_type(field);
                     accs[col].type  = col_types_[col];
                 }
-                update_accumulator(accs[col], field, col_types_[col]);
+                update_accumulator(
+                    accs[col],
+                    field,
+                    col_types_[col],
+                    (hlls && col < hlls->size()) ? &(*hlls)[col] : nullptr);
             }
 
             ++chunk_rows;
@@ -510,12 +524,28 @@ std::string_view CsvStreamReader::read_line_mmap() {
 // ─────────────────────────────────────────────────────────────────────────────
 bool CsvStreamReader::parse_line_sv(std::string_view                line,
                                     std::vector<std::string_view>&  fields) {
+    return parse_csv_line_sv(
+        line,
+        config_.delimiter,
+        config_.quote_char,
+        config_.escape_char,
+        scanner_fn_,
+        fields,
+        fields_storage_
+    );
+}
+
+bool CsvStreamReader::parse_csv_line_sv(std::string_view                line,
+                                        char                            delim,
+                                        char                            quote,
+                                        char                            escape_char,
+                                        ScanFn                          scanner_fn,
+                                        std::vector<std::string_view>&  fields,
+                                        std::deque<std::string>&        fields_storage) {
     fields.clear();
 
     const char* data  = line.data();
     size_t      len   = line.size();
-    const char  delim = config_.delimiter;
-    const char  quote = config_.quote_char;
 
     if (len == 0) {
         // Empty line — push one empty field and return
@@ -545,7 +575,7 @@ bool CsvStreamReader::parse_line_sv(std::string_view                line,
             bool has_escape = false;
             size_t qpos = pos;
             while (qpos < len) {
-                if (config_.escape_char != '\0' && data[qpos] == config_.escape_char
+                if (escape_char != '\0' && data[qpos] == escape_char
                     && qpos + 1 < len) {
                     has_escape = true;
                     qpos += 2;
@@ -570,7 +600,7 @@ bool CsvStreamReader::parse_line_sv(std::string_view                line,
                 unescaped.reserve(qpos - field_start);
                 size_t p = field_start;
                 while (p < qpos) {
-                    if (config_.escape_char != '\0' && data[p] == config_.escape_char
+                    if (escape_char != '\0' && data[p] == escape_char
                         && p + 1 < qpos) {
                         unescaped += data[++p];
                         ++p;
@@ -581,12 +611,23 @@ bool CsvStreamReader::parse_line_sv(std::string_view                line,
                         unescaped += data[p++];
                     }
                 }
-                fields_storage_.push_back(std::move(unescaped));
-                fields.push_back(std::string_view(fields_storage_.back()));
+                fields_storage.push_back(std::move(unescaped));
+                fields.push_back(std::string_view(fields_storage.back()));
                 pos = (qpos < len) ? qpos + 1 : qpos;
             }
 
-            // After closing quote: expect delimiter or end-of-line
+            // After closing quote: consume any trailing unquoted chars up to
+            // next delimiter/EOL (matching Python csv.reader liberal behavior)
+            // instead of aborting the rest of the row.
+            if (pos < len && data[pos] != delim) {
+                size_t extra_start = pos;
+                size_t next_delim = scanner_fn(data, len, pos, delim, delim);
+                std::string combined(fields.back());
+                combined.append(data + extra_start, next_delim - extra_start);
+                fields_storage.push_back(std::move(combined));
+                fields.back() = std::string_view(fields_storage.back());
+                pos = next_delim;
+            }
             if (pos < len && data[pos] == delim) {
                 ++pos;  // consume delimiter and continue to next field
                 // If delimiter is at the very end, we'll push empty field at bottom
@@ -607,7 +648,7 @@ bool CsvStreamReader::parse_line_sv(std::string_view                line,
             // so the scanner stops only at the field delimiter (treating any
             // in-field quote as a regular character — liberal CSV mode).
             size_t field_start = pos;
-            size_t end_pos     = scanner_fn_(data, len, pos, delim, delim);
+            size_t end_pos     = scanner_fn(data, len, pos, delim, delim);
 
             fields.push_back(std::string_view(data + field_start, end_pos - field_start));
             pos = end_pos;
@@ -663,11 +704,8 @@ ColumnType CsvStreamReader::detect_type_sv(std::string_view sv) {
     double dummy;
     if (fast_atod(s, len, dummy)) return ColumnType::FLOAT;
 
-    // Datetime heuristic
-    bool has_date_sep = (sv.find('-') != sv.npos || sv.find('/') != sv.npos);
-    bool has_time_sep = (sv.find(':') != sv.npos || sv.find('T') != sv.npos);
-    if (has_date_sep && len >= 8) return ColumnType::DATETIME;
-    if (has_date_sep && has_time_sep) return ColumnType::DATETIME;
+    // Datetime heuristic (avoids false positives on English hyphenated words)
+    if (fast_looks_like_datetime(s, len)) return ColumnType::DATETIME;
 
     return ColumnType::STRING;
 }
@@ -694,7 +732,8 @@ bool CsvStreamReader::is_null_sv(std::string_view field) const noexcept {
 // ─────────────────────────────────────────────────────────────────────────────
 static inline void update_numeric_field(ColumnAccumulator& acc,
                                         std::string_view   field,
-                                        ColumnType         type) {
+                                        ColumnType         type,
+                                        HyperLogLog*       hll = nullptr) {
     if (type == ColumnType::INTEGER) {
         int64_t  val_i64     = 0;
         uint64_t val_u64     = 0;
@@ -702,8 +741,10 @@ static inline void update_numeric_field(ColumnAccumulator& acc,
         if (fast_atoi64(field.data(), field.size(), val_i64, val_u64, is_unsigned)) {
             if (is_unsigned) {
                 acc.update_uint64(val_u64);
+                if (hll) hll->add(static_cast<double>(val_u64));
             } else {
                 acc.update_int64(val_i64);
+                if (hll) hll->add(static_cast<double>(val_i64));
             }
         } else {
             acc.update_type_mismatch();
@@ -714,6 +755,7 @@ static inline void update_numeric_field(ColumnAccumulator& acc,
     double val = 0.0;
     if (fast_atod(field.data(), field.size(), val)) {
         acc.update(val);
+        if (hll) hll->add(val);
     } else {
         acc.update_type_mismatch();
     }
@@ -724,17 +766,23 @@ static inline void update_numeric_field(ColumnAccumulator& acc,
 // ─────────────────────────────────────────────────────────────────────────────
 void CsvStreamReader::update_accumulator_sv(ColumnAccumulator& acc,
                                              std::string_view   field,
-                                             ColumnType         type) {
+                                             ColumnType         type,
+                                             HyperLogLog*       hll) {
     switch (type) {
         case ColumnType::INTEGER:
         case ColumnType::FLOAT:
-            update_numeric_field(acc, field, type);
+            update_numeric_field(acc, field, type, hll);
             break;
         case ColumnType::BOOLEAN: {
             // FIX C-H12: Use strict case-insensitive parser to avoid
             // matching "track", "field", "from", etc.
             double bv = fast_parse_bool(field.data(), field.size());
-            if (bv >= 0.0) acc.update(bv); else acc.update_null();
+            if (bv >= 0.0) {
+                acc.update(bv);
+                if (hll) hll->add(bv);
+            } else {
+                acc.update_null();
+            }
             break;
         }
         case ColumnType::STRING:
@@ -744,6 +792,7 @@ void CsvStreamReader::update_accumulator_sv(ColumnAccumulator& acc,
             // update_string_sv is the zero-copy path — already exists in
             // column_accumulator.hpp (added in v1 but unused until now)
             acc.update_string_sv(field);
+            if (hll) hll->add(field);
             break;
         }
     }
@@ -862,30 +911,34 @@ ColumnType CsvStreamReader::detect_type(const std::string& s) {
     if (is_int) return ColumnType::INTEGER;
     double dummy;
     if (fast_atod(s.data(), s.size(), dummy)) return ColumnType::FLOAT;
-    bool has_date_sep = (s.find('-') != std::string::npos || s.find('/') != std::string::npos);
-    bool has_time_sep = (s.find(':') != std::string::npos || s.find('T') != std::string::npos);
-    if (has_date_sep && s.size() >= 8) return ColumnType::DATETIME;
-    if (has_date_sep && has_time_sep)  return ColumnType::DATETIME;
+    if (fast_looks_like_datetime(s.data(), s.size())) return ColumnType::DATETIME;
     return ColumnType::STRING;
 }
 
 void CsvStreamReader::update_accumulator(ColumnAccumulator& acc,
                                           const std::string& field,
-                                          ColumnType         type) {
+                                          ColumnType         type,
+                                          HyperLogLog*       hll) {
     switch (type) {
         case ColumnType::INTEGER:
         case ColumnType::FLOAT:
-            update_numeric_field(acc, std::string_view(field), type);
+            update_numeric_field(acc, std::string_view(field), type, hll);
             break;
         case ColumnType::BOOLEAN: {
             // FIX C-H12: Use strict case-insensitive parser to avoid
             // matching "track", "field", "from", etc.
             double bv = fast_parse_bool(field.data(), field.size());
-            if (bv >= 0.0) acc.update(bv); else acc.update_null();
+            if (bv >= 0.0) {
+                acc.update(bv);
+                if (hll) hll->add(bv);
+            } else {
+                acc.update_null();
+            }
             break;
         }
         default: {
             acc.update_string(field);
+            if (hll) hll->add(field);
             break;
         }
     }

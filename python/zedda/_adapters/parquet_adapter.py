@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import time
 from collections.abc import Iterator
+from typing import Any
 
 from .. import fasteda_core as _core
 from .._constants import ARROW_ARRAY_SIZE as _ARROW_ARRAY_SIZE
@@ -42,8 +43,8 @@ class ParquetAdapter(InputAdapter):
         self.is_sampled = is_sampled
         self.sample_size = sample_size
         self.correlate = correlate
-        self._profile = None
-        self._footer_metrics = {}
+        self._profile: Any = None
+        self._footer_metrics: dict[str, dict[str, Metric]] = {}
         self._total_rows = 0
         self._num_row_groups = 0
         self._final_is_sampled = False
@@ -85,6 +86,11 @@ class ParquetAdapter(InputAdapter):
         )
 
         rows_read = 0
+        schema_buf = (ctypes.c_uint8 * _ARROW_SCHEMA_SIZE)()
+        array_buf = (ctypes.c_uint8 * _ARROW_ARRAY_SIZE)()
+        ptr_schema = ctypes.addressof(schema_buf)
+        ptr_array = ctypes.addressof(array_buf)
+
         for rg_idx in self.selected_groups:
             if rows_read >= rows_to_read:
                 break
@@ -97,27 +103,21 @@ class ParquetAdapter(InputAdapter):
                     batch = batch.slice(0, rows_to_read - rows_read)
                 rows_read += batch.num_rows
 
-                schema_buf = (ctypes.c_uint8 * _ARROW_SCHEMA_SIZE)()
-                array_buf = (ctypes.c_uint8 * _ARROW_ARRAY_SIZE)()
-                ptr_schema = ctypes.addressof(schema_buf)
-                ptr_array = ctypes.addressof(array_buf)
+                ctypes.memset(ptr_schema, 0, _ARROW_SCHEMA_SIZE)
+                ctypes.memset(ptr_array, 0, _ARROW_ARRAY_SIZE)
                 batch._export_to_c(ptr_array, ptr_schema)
                 if not ptr_schema or not ptr_array:
                     raise RuntimeError(
                         "Arrow C Data Interface export produced null pointers"
                     )
                 profiler.consume_batch(ptr_schema, ptr_array)
-                del schema_buf, array_buf
 
         if rows_read == 0:
             batch = empty_record_batch(self.pf.schema_arrow)
-            schema_buf = (ctypes.c_uint8 * _ARROW_SCHEMA_SIZE)()
-            array_buf = (ctypes.c_uint8 * _ARROW_ARRAY_SIZE)()
-            ptr_schema = ctypes.addressof(schema_buf)
-            ptr_array = ctypes.addressof(array_buf)
+            ctypes.memset(ptr_schema, 0, _ARROW_SCHEMA_SIZE)
+            ctypes.memset(ptr_array, 0, _ARROW_ARRAY_SIZE)
             batch._export_to_c(ptr_array, ptr_schema)
             profiler.consume_batch(ptr_schema, ptr_array)
-            del schema_buf, array_buf
 
         self._profile = profiler.finalize()
         self._rows_examined = rows_read
@@ -154,16 +154,28 @@ class ParquetAdapter(InputAdapter):
                     method="parquet_footer",
                 )
 
-                if exact_min is not None and isinstance(exact_min, (int, float)):
+                if (
+                    exact_min is not None
+                    and isinstance(exact_min, (int, float))
+                    and not isinstance(exact_min, bool)
+                ):
                     metrics["min"] = Metric(
-                        value=float(exact_min),
+                        value=exact_min
+                        if isinstance(exact_min, int)
+                        else float(exact_min),
                         status=MetricStatus.EXACT,
                         coverage=coverage,
                         method="parquet_footer",
                     )
-                if exact_max is not None and isinstance(exact_max, (int, float)):
+                if (
+                    exact_max is not None
+                    and isinstance(exact_max, (int, float))
+                    and not isinstance(exact_max, bool)
+                ):
                     metrics["max"] = Metric(
-                        value=float(exact_max),
+                        value=exact_max
+                        if isinstance(exact_max, int)
+                        else float(exact_max),
                         status=MetricStatus.EXACT,
                         coverage=coverage,
                         method="parquet_footer",

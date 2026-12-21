@@ -10,6 +10,7 @@ Internal — not part of the public API.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from ._warnings import is_outlier_column, detect_column_issues, get_fix_action
@@ -36,7 +37,13 @@ def generate_fix_code(p: Any) -> dict:
     all_code = []
 
     # Priority order: drop > impute > clip > encode
-    action_priority = {"drop": 1, "impute": 2, "clip": 3, "encode": 4}
+    action_priority = {
+        "drop": 1,
+        "drop_invalid": 2,
+        "impute": 3,
+        "clip": 4,
+        "encode": 5,
+    }
 
     for col in p.columns:
         issues = detect_column_issues(col, p)
@@ -57,14 +64,14 @@ def generate_fix_code(p: Any) -> dict:
                 best_issue = issue
                 best_action = action
 
-        if not best_action:
+        if not best_action or best_issue is None:
             continue
 
         display_line = best_action.get("message", "")
         code_line = best_action.get("fix_code", "")
         itype = best_issue["type"]
 
-        if itype in ("high_nulls", "moderate_nulls"):
+        if itype in ("high_nulls", "moderate_nulls", "type_mismatch"):
             null_fixes.append((display_line, code_line))
         elif itype == "outlier":
             outlier_fixes.append((display_line, code_line))
@@ -121,7 +128,7 @@ def apply_fixes_to_dataframe(df: Any, p: Any) -> Any:
             elif col.type_str in ("str", "unknown"):
                 m = df[col.name].mode()
                 if not m.empty:
-                    df[col.name] = df[col.name].fillna(m[0]).infer_objects(copy=False)
+                    df[col.name] = df[col.name].fillna(m[0]).infer_objects()
 
     # Apply outlier fixes (clip, not log1p — FIX P-C2)
     for col in p.columns:
@@ -138,18 +145,37 @@ def apply_fixes_to_dataframe(df: Any, p: Any) -> Any:
                     .clip(upper=upper)
                 )
 
-    # Apply ID column drops
-    id_cols = [
-        col.name for col in p.columns if col.type_str == "int" and col.unique_pct > 95
-    ]
-    if id_cols:
-        df = df.drop(columns=id_cols, errors="ignore")
-
-    # Apply encoding fixes
+    # Apply ID integer and clean constant drops (preserves >1% null columns for imputation)
+    drop_cols: list[str] = []
     for col in p.columns:
-        if col.type_str in ("str", "unknown") and col.unique_approx > 50:
-            if col.name in df.columns:
-                df[col.name] = pd.Categorical(df[col.name]).codes
+        if col.name not in df.columns:
+            continue
+        unique_pct = float(getattr(col, "unique_pct", 0.0) or 0.0)
+        is_const = bool(getattr(col, "is_constant", False))
+        null_pct = float(getattr(col, "null_pct", 0.0) or 0.0)
+        if (
+            not is_const
+            and col.type_str == "int"
+            and unique_pct > 95
+            and not is_outlier_column(col)
+        ) or (is_const and null_pct <= 1.0):
+            drop_cols.append(col.name)
+    if drop_cols:
+        df = df.drop(columns=drop_cols, errors="ignore")
+
+    # Apply encoding fixes for high-cardinality string columns (impute missing first)
+    for col in p.columns:
+        if (
+            col.type_str in ("str", "unknown")
+            and col.name in df.columns
+            and col.unique_approx is not None
+            and col.unique_approx > 50
+        ):
+            if df[col.name].isna().any():
+                m = df[col.name].mode()
+                fill_s = m[0] if not m.empty else "Unknown"
+                df[col.name] = df[col.name].fillna(fill_s)
+            df[col.name] = pd.Categorical(df[col.name]).codes
 
     return df
 
@@ -172,17 +198,23 @@ def fix(
     from ._format import safe_symbol
     from pathlib import Path
 
+    def _plain_escape(val: str) -> str:
+        return str(val)
+
+    rich_escape: Callable[[str], str]
+
     try:
         from rich.console import Console
-        from rich.markup import escape as rich_escape
+        from rich.markup import escape as _rich_escape
         from rich.panel import Panel
 
         _console_default = Console()
         _rich_default = True
+        rich_escape = _rich_escape
     except ImportError:
         _console_default = None
         _rich_default = False
-        rich_escape = str
+        rich_escape = _plain_escape
 
     import sys
 
@@ -239,7 +271,7 @@ def fix(
                 best_issue = issue
                 best_action = action
 
-        if not best_action:
+        if not best_action or best_issue is None:
             continue
 
         arrow_r = safe_symbol("→", "->")
@@ -279,6 +311,13 @@ def fix(
                 expand=False,
             )
         )
+        if apply:
+            try:
+                from ._resolve import load_dataframe
+
+                return load_dataframe(path)
+            except Exception:
+                return None
         return None
 
     n_issues = len(all_fixes)
