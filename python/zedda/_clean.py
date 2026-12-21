@@ -472,8 +472,11 @@ def clean(
                                     else coerced_col.astype("Int64")
                                 )
                                 continue
-                            except (ValueError, TypeError, OverflowError):
-                                pass
+                            except (ValueError, TypeError, OverflowError) as exc:
+                                # Best-effort dtype restoration: if integer casting fails,
+                                # keep the numerically coerced column instead of failing
+                                # the cleaning pipeline.
+                                _ = exc
                     out_frame[cname] = coerced_col
             return out_frame
 
