@@ -122,7 +122,7 @@ def generate_plan(p: Any) -> CleaningPlan:
             continue
 
         # Constant column -> drop
-        if is_constant and null_pct <= 50:
+        if is_constant:
             changes.append(
                 Change(
                     column=col_name,
