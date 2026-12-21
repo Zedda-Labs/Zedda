@@ -123,7 +123,8 @@ def _detect_text_dialect(path_str: str, ext: str) -> tuple[str, str]:
             dialect = csv.Sniffer().sniff(sample, delimiters=",\t;|:")
             if dialect.delimiter in (",", "\t", ";", "|", ":"):
                 delim = dialect.delimiter
-    except Exception:
+    except (OSError, UnicodeDecodeError, csv.Error):
+        # Delimiter sniffing is best-effort; keep default delimiter on failure.
         pass
     return delim, enc
 
