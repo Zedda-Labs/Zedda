@@ -255,7 +255,7 @@ static inline bool fast_looks_like_datetime(const char* s, size_t len) {
             return false;
         }
     }
-    return has_date_sep && digits >= 6 && (has_time_sep || digits >= 6);
+    return has_date_sep && digits >= 6;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
