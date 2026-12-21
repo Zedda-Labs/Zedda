@@ -112,8 +112,9 @@ def _detect_text_dialect(path_str: str, ext: str) -> tuple[str, str]:
             enc = "utf-8-sig"
         elif raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
             enc = "utf-16"
-    except OSError:
-        pass
+    except OSError as _err:
+        # Best-effort detection: unreadable files keep the default encoding.
+        enc = "utf-8"
 
     delim = "\t" if ext == ".tsv" else ","
     try:
