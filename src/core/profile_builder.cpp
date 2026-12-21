@@ -92,15 +92,21 @@ static void parse_fields_sv(
         size_t flen = static_cast<size_t>(field_end - field_start);
         if (field_was_quoted && close_quote_ptr != nullptr && close_quote_ptr + 1 < field_end) {
             size_t start_idx = arena.size();
-            for (const char* q = field_start; q < field_end; ++q) {
-                if (q == close_quote_ptr) continue;
+            const char* q = field_start;
+            while (q < field_end) {
+                if (q == close_quote_ptr) {
+                    ++q;
+                    continue;
+                }
                 if (has_escape && escape != '\0' && *q == escape && q + 1 < close_quote_ptr) {
-                    arena.push_back(*++q);
+                    arena.push_back(*(q + 1));
+                    q += 2;
                 } else if (has_escape && *q == quote && q + 1 < close_quote_ptr && *(q + 1) == quote) {
                     arena.push_back(quote);
-                    ++q;
+                    q += 2;
                 } else {
                     arena.push_back(*q);
+                    ++q;
                 }
             }
             fields.emplace_back(arena.data() + start_idx, arena.size() - start_idx);
